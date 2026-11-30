@@ -1,0 +1,13 @@
+import type { Context } from '@deepseek-ai/cordis';
+import { Config } from './config.ts';
+export { Config, DEFAULT_OPENDESIGN_MODELS } from './config.ts';
+export type { ModelConfigEntry, PluginOptions, ProtocolKind, SubscriptionConfigEntry, } from './config.ts';
+export { QuotaManager, parseRemoteQuotaPayload } from './quota.ts';
+export type { QuotaSnapshot, QuotaStatus } from './quota.ts';
+export { SubscriptionRouter, computePrefixHash, sessionRoutingKey } from './router.ts';
+export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts';
+export { OpenDesignLlmAdapter } from './adapter.ts';
+export { PROVIDER_ID } from './protocols/discovery.ts';
+export declare const name = "opendesign-subscriptions";
+export declare const inject: string[];
+export declare function apply(ctx: Context, config: Config): void;

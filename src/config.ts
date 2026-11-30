@@ -1,0 +1,136 @@
+import z from '@deepseek-ai/schemastery'
+
+export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses'
+
+export interface ModelConfigEntry {
+  id: string
+  name?: string
+  protocol?: ProtocolKind
+  contextWindow?: number
+  maxTokens?: number
+  supportsImages?: boolean
+  reasoningEfforts?: string[]
+}
+
+export interface SubscriptionConfigEntry {
+  id: string
+  name: string
+  enabled: boolean
+  apiKeyRef: string
+  baseUrl?: string
+  protocol?: ProtocolKind
+  weight: number
+  workspaceId?: string
+  sessionTokenRef?: string
+  quotaUrl?: string
+  quotaAuthHeader?: string
+  models?: ModelConfigEntry[]
+}
+
+export interface PluginOptions {
+  providerName: string
+  defaultBaseUrl: string
+  defaultProtocol: ProtocolKind
+  quotaApiBaseUrl: string
+  cacheTtlMs: number
+  cooldownBaseMs: number
+  cooldownMaxMs: number
+  quotaPollIntervalMs: number
+  defaultModels: ModelConfigEntry[]
+  subscriptions: SubscriptionConfigEntry[]
+}
+
+const ProtocolSchema = z.union([
+  z.const('openai-completions' as const),
+  z.const('anthropic-messages' as const),
+  z.const('openai-responses' as const),
+])
+
+const ModelConfigSchema = z.object({
+  id: z.string().required(),
+  name: z.string(),
+  protocol: ProtocolSchema,
+  contextWindow: z.number().min(1024),
+  maxTokens: z.number().min(1),
+  supportsImages: z.boolean(),
+  reasoningEfforts: z.array(z.string()),
+})
+
+const SubscriptionConfigSchema = z.object({
+  id: z.string().required(),
+  name: z.string().default('OpenDesign Subscription'),
+  enabled: z.boolean().default(true),
+  apiKeyRef: z.string().required(),
+  baseUrl: z.string(),
+  protocol: ProtocolSchema,
+  weight: z.number().min(0).max(10000).default(100),
+  workspaceId: z.string(),
+  sessionTokenRef: z.string(),
+  quotaUrl: z.string(),
+  quotaAuthHeader: z.string(),
+  models: z.array(ModelConfigSchema),
+})
+
+export const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[] = [
+  {
+    id: 'deepseek-v4.1-flash',
+    name: 'DeepSeek V4.1 Flash',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
+  },
+  {
+    id: 'claude-sonnet-4-5',
+    name: 'Claude Sonnet 4.5',
+    protocol: 'anthropic-messages',
+    contextWindow: 200000,
+    maxTokens: 16384,
+    supportsImages: true,
+    reasoningEfforts: ['off', 'low', 'medium', 'high'],
+  },
+  {
+    id: 'gpt-5',
+    name: 'GPT-5',
+    protocol: 'openai-responses',
+    contextWindow: 272000,
+    maxTokens: 32768,
+    supportsImages: true,
+    reasoningEfforts: ['low', 'medium', 'high'],
+  },
+]
+
+export const Config = z.object({
+  providerName: z.string().default('OpenDesign'),
+  defaultBaseUrl: z.string().default('https://amr-link.open-design.ai/v1'),
+  defaultProtocol: ProtocolSchema.default('openai-completions'),
+  quotaApiBaseUrl: z.string().default('https://amr-api.open-design.ai'),
+  cacheTtlMs: z.number().min(5000).default(300_000),
+  cooldownBaseMs: z.number().min(1000).default(60_000),
+  cooldownMaxMs: z.number().min(5000).default(900_000),
+  quotaPollIntervalMs: z.number().min(10_000).default(120_000),
+  defaultModels: z.array(ModelConfigSchema).default(DEFAULT_OPENDESIGN_MODELS),
+  subscriptions: z.array(SubscriptionConfigSchema).default([]),
+}) as z<PluginOptions>
+
+export type Config = PluginOptions
+
+export function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '')
+}
+
+export function resolveSubscriptionBaseUrl(sub: SubscriptionConfigEntry, options: PluginOptions): string {
+  return normalizeBaseUrl(sub.baseUrl?.trim() ? sub.baseUrl : options.defaultBaseUrl)
+}
+
+export function resolveProtocolForRequest(
+  sub: SubscriptionConfigEntry,
+  modelId: string,
+  options: PluginOptions,
+): ProtocolKind {
+  const subModel = sub.models?.find(m => m.id === modelId)
+  if (subModel?.protocol) return subModel.protocol
+  if (sub.protocol) return sub.protocol
+  const globalModel = options.defaultModels.find(m => m.id === modelId)
+  if (globalModel?.protocol) return globalModel.protocol
+  return options.defaultProtocol
+}

@@ -1,0 +1,71 @@
+import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-locale/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import { OpenDesignSettingsPanel, type PluginConfigDraft } from './OpenDesignSettingsPanel.tsx'
+import { en, zh, type OpenDesignLocaleKey } from './locales.ts'
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface LocaleNamespaceMap {
+    'settings.opendesign': OpenDesignLocaleKey
+  }
+}
+
+export const NS = 'settings.opendesign'
+export const SETTINGS_NS = 'opendesign-subscriptions'
+export const PACKAGE_NAME = 'dsh-opendesign-subscription-manager'
+
+export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.credentials']
+
+export function apply(ctx: ClientContext): void {
+  const t = ctx.locale.bind(NS) as (key: OpenDesignLocaleKey) => string
+  ctx.effect(
+    () => ctx.locale.register(NS, { zh, en }),
+    'opendesign-subscriptions: locale dictionaries',
+  )
+
+  const form = ctx.configForms.get<PluginConfigDraft>(SETTINGS_NS)
+
+  const storeCredential = async (ref: string, value: string): Promise<string | undefined> => {
+    const response = await ctx.remote.credentials.set(ref, value)
+    return response.ok ? undefined : response.error.message
+  }
+
+  const removeCredential = async (ref: string): Promise<string | undefined> => {
+    const response = await ctx.remote.credentials.unset(ref)
+    return response.ok ? undefined : response.error.message
+  }
+
+  const injectProps = () => ({
+    form,
+    storeCredential,
+    removeCredential,
+  })
+
+  // 1. Register on Plugins -> Installed -> OpenDesign bundle detail page
+  ctx.effect(
+    () => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+      name: 'plugins.bundle.config',
+      key: PACKAGE_NAME,
+      locale: NS,
+      inject: injectProps,
+    }, OpenDesignSettingsPanel)),
+    'opendesign-subscriptions: plugins.bundle.config slot',
+  )
+
+  // 2. Also register as a dedicated Settings sidebar section for quick access
+  ctx.effect(
+    () => ctx.slots.inject('settings.section', () => ctx.slots.register({
+      name: 'settings.section',
+      id: 'opendesign',
+      order: 45,
+      label: () => t('title'),
+      locale: NS,
+      inject: injectProps,
+    }, OpenDesignSettingsPanel)),
+    'opendesign-subscriptions: settings.section slot',
+  )
+}

@@ -1,0 +1,157 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/cordis-plugin-loader'
+import { resolveCredentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
+import type {} from '@deepseek-ai/dsh-settings'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+import { Config, type PluginOptions } from './config.ts'
+import { QuotaManager } from './quota.ts'
+import { SubscriptionRouter } from './router.ts'
+import { OpenDesignLlmAdapter } from './adapter.ts'
+import { registerHttpApi } from './http-api.ts'
+import { PROVIDER_ID } from './protocols/discovery.ts'
+
+export { Config, DEFAULT_OPENDESIGN_MODELS } from './config.ts'
+export type {
+  ModelConfigEntry,
+  PluginOptions,
+  ProtocolKind,
+  SubscriptionConfigEntry,
+} from './config.ts'
+export { QuotaManager, parseRemoteQuotaPayload } from './quota.ts'
+export type { QuotaSnapshot, QuotaStatus } from './quota.ts'
+export { SubscriptionRouter, computePrefixHash, sessionRoutingKey } from './router.ts'
+export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts'
+export { OpenDesignLlmAdapter } from './adapter.ts'
+export { PROVIDER_ID } from './protocols/discovery.ts'
+
+export const name = 'opendesign-subscriptions'
+export const inject = ['llm']
+
+export function apply(ctx: Context, config: Config): void {
+  const settingsNs = ctx.fiber.entry?.options.id ?? name
+  const getOptions = (): PluginOptions => config
+
+  const toRef = (ref: string): CredentialRef => ref as CredentialRef
+
+  const resolveSecret = async (ref: string): Promise<string | undefined> => {
+    if (!ref.trim()) return undefined
+    try {
+      return await resolveCredentialRef(ctx, toRef(ref.trim()))
+    } catch {
+      return undefined
+    }
+  }
+
+  const describeSecret = async (ref: string): Promise<{ configured: boolean; preview?: string }> => {
+    const creds = ctx.get('credentials')
+    if (creds && ref.trim()) {
+      try {
+        const info = await creds.describe(toRef(ref.trim()))
+        return {
+          configured: info.configured,
+          ...(info.masked ? { preview: info.masked } : {}),
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    const val = await resolveSecret(ref)
+    if (!val) return { configured: false }
+    const preview = val.length <= 8 ? '••••' : `${val.slice(0, 4)}…${val.slice(-4)}`
+    return { configured: true, preview }
+  }
+
+  const setSecret = async (ref: string, value: string): Promise<void> => {
+    const creds = ctx.get('credentials')
+    if (!creds) throw new Error('dsh credentials service is not available')
+    await creds.set(toRef(ref.trim()), value)
+  }
+
+  const unsetSecret = async (ref: string): Promise<void> => {
+    const creds = ctx.get('credentials')
+    if (!creds) return
+    await creds.unset(toRef(ref.trim()))
+  }
+
+  const quotaManager = new QuotaManager({ resolveSecret })
+  const router = new SubscriptionRouter({ quotaManager })
+
+  const adapter = new OpenDesignLlmAdapter({
+    getOptions,
+    resolveSecret,
+    quotaManager,
+    router,
+    onLog: (level, message) => {
+      if (level === 'warn') ctx.logger.warn(`[opendesign] ${message}`)
+      else ctx.logger.info(`[opendesign] ${message}`)
+    },
+  })
+
+  // Register settings schema integration without auto-generating duplicate generic form
+  ctx.inject(['settings'], (child) => {
+    child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
+  })
+
+  // Register single OpenDesign provider route & configurable provider entry
+  ctx.llm.registerAdapter([PROVIDER_ID], adapter)
+  ctx.llm.registerConfigurableProviders([
+    {
+      provider: PROVIDER_ID,
+      displayName: config.providerName || 'OpenDesign',
+      settingsNs,
+      settingsPath: [],
+    },
+  ])
+
+  // Expose live HTTP status/credential/test endpoints on WebServer when running in Web mode
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(
+      () => registerHttpApi({
+        ctx: webCtx,
+        getOptions,
+        quotaManager,
+        router,
+        adapter,
+        describeSecret,
+        resolveSecret,
+        setSecret,
+        unsetSecret,
+      }),
+      'opendesign-subscriptions: http-api',
+    )
+  })
+
+  // Periodic background quota polling + initial refresh
+  let pollTimer: NodeJS.Timeout | undefined
+  const runQuotaRefresh = async (): Promise<void> => {
+    try {
+      await quotaManager.refreshAll(getOptions())
+    } catch (error) {
+      ctx.logger.warn('[opendesign] periodic quota refresh failed', error)
+    }
+  }
+
+  const schedulePolling = (): void => {
+    if (pollTimer) clearInterval(pollTimer)
+    const intervalMs = Math.max(10_000, getOptions().quotaPollIntervalMs)
+    pollTimer = setInterval(() => {
+      void runQuotaRefresh()
+    }, intervalMs)
+    pollTimer.unref?.()
+  }
+
+  ctx.effect(() => {
+    void runQuotaRefresh()
+    schedulePolling()
+    return () => {
+      if (pollTimer) clearInterval(pollTimer)
+    }
+  }, 'opendesign-subscriptions: quota-poller')
+
+  // Invalidate model cache & refresh quotas whenever configuration changes live
+  ctx.on('loader/volatile-update', () => {
+    adapter.invalidateModelCache()
+    ctx.emit('llm/models-updated', PROVIDER_ID)
+    void runQuotaRefresh()
+  })
+}

@@ -1,0 +1,35 @@
+import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client';
+import type { OpenDesignLocaleKey } from './locales.ts';
+export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses';
+export interface SubscriptionConfigDraft {
+    id: string;
+    name: string;
+    enabled: boolean;
+    apiKeyRef: string;
+    baseUrl?: string;
+    protocol?: ProtocolKind;
+    weight: number;
+    workspaceId?: string;
+    sessionTokenRef?: string;
+    quotaUrl?: string;
+    quotaAuthHeader?: string;
+}
+export interface PluginConfigDraft {
+    providerName: string;
+    defaultBaseUrl: string;
+    defaultProtocol: ProtocolKind;
+    quotaApiBaseUrl: string;
+    cacheTtlMs: number;
+    cooldownBaseMs: number;
+    cooldownMaxMs: number;
+    quotaPollIntervalMs: number;
+    subscriptions: SubscriptionConfigDraft[];
+}
+export interface OpenDesignSettingsPanelProps {
+    readonly view?: 'summary' | 'page';
+    readonly form?: ConfigForm<PluginConfigDraft>;
+    readonly t: (key: OpenDesignLocaleKey, params?: Record<string, unknown>) => string;
+    readonly storeCredential: (ref: string, value: string) => Promise<string | undefined>;
+    readonly removeCredential: (ref: string) => Promise<string | undefined>;
+}
+export declare function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps): import("react").JSX.Element;
