@@ -101,11 +101,28 @@ export async function* streamAnthropicMessages(ctx: ProtocolCallContext): AsyncI
   const endpoint = resolveAnthropicMessagesUrl(ctx.baseUrl)
   const systemText = collectSystemText(ctx.options)
 
+  const thinkingBudgets: Record<string, number> = {
+    low: 2048,
+    medium: 8192,
+    high: 16384,
+    max: 32768,
+  }
+  const thinkingBudget = ctx.options.reasoningEffort && ctx.options.reasoningEffort !== 'off'
+    ? (thinkingBudgets[ctx.options.reasoningEffort] ?? 8192)
+    : undefined
+  const baseMaxTokens = ctx.options.maxTokens ?? 8192
+  const maxTokens = thinkingBudget !== undefined && baseMaxTokens <= thinkingBudget
+    ? thinkingBudget + 4096
+    : baseMaxTokens
+
   const body: Record<string, unknown> = {
     model: ctx.model,
-    max_tokens: ctx.options.maxTokens ?? 8192,
+    max_tokens: maxTokens,
     messages: projectAnthropicMessages(ctx.options),
     stream: true,
+  }
+  if (thinkingBudget !== undefined) {
+    body.thinking = { type: 'enabled', budget_tokens: thinkingBudget }
   }
   if (systemText) {
     body.system = [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }]

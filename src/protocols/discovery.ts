@@ -5,11 +5,32 @@ import type { ResolveSecret } from '../quota.ts'
 
 export const PROVIDER_ID = 'opendesign'
 
+export const DEFAULT_REASONING_EFFORTS: readonly string[] = ['off', 'low', 'medium', 'high', 'max']
+
+interface RemoteModelItem {
+  id?: string
+  name?: string
+  display_name?: string
+  enabled?: boolean
+  context_length?: number
+  max_tokens?: number
+  architecture?: {
+    input_modalities?: unknown
+    output_modalities?: unknown
+  }
+  metadata?: {
+    context_limit?: number
+    context_budget?: number
+    output_budget?: number
+  }
+}
+
 function toLlmModelInfo(entry: ModelConfigEntry): LlmModelInfo {
   return {
     provider: PROVIDER_ID,
     id: entry.id,
     name: entry.name ?? entry.id,
+    inputModalities: entry.supportsImages ? ['text', 'image'] : ['text'],
   }
 }
 
@@ -33,16 +54,32 @@ export async function fetchSubscriptionModels(
   try {
     const res = await fetchImpl(`${baseUrl}/models`, { headers, signal })
     if (!res.ok) return []
-    const payload = await res.json() as { data?: Array<{ id?: string; name?: string; display_name?: string; context_length?: number; max_tokens?: number }> }
+    const payload = await res.json() as { data?: RemoteModelItem[] }
     if (!Array.isArray(payload.data)) return []
     return payload.data
-      .filter(item => typeof item.id === 'string' && item.id.trim() !== '')
-      .map(item => ({
-        id: item.id!.trim(),
-        name: item.display_name ?? item.name ?? item.id!.trim(),
-        ...(typeof item.context_length === 'number' ? { contextWindow: item.context_length } : {}),
-        ...(typeof item.max_tokens === 'number' ? { maxTokens: item.max_tokens } : {}),
-      }))
+      .filter((item) => {
+        if (typeof item.id !== 'string' || item.id.trim() === '') return false
+        if (item.enabled === false) return false
+        const outs = item.architecture?.output_modalities
+        if (Array.isArray(outs) && outs.length > 0 && !outs.includes('text')) return false
+        return true
+      })
+      .map((item) => {
+        const contextWindow = item.metadata?.context_limit
+          ?? item.metadata?.context_budget
+          ?? item.context_length
+        const maxTokens = item.metadata?.output_budget ?? item.max_tokens
+        const inputs = item.architecture?.input_modalities
+        const supportsImages = Array.isArray(inputs) && inputs.includes('image')
+        return {
+          id: item.id!.trim(),
+          name: item.display_name ?? item.name ?? item.id!.trim(),
+          ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
+          ...(typeof maxTokens === 'number' ? { maxTokens } : {}),
+          supportsImages,
+          reasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
+        }
+      })
   } catch {
     return []
   }

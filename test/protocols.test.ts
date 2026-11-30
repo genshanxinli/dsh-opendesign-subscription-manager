@@ -211,4 +211,58 @@ describe('Protocols, Failover & Unified Catalog', () => {
     assert.equal(gptUsage.usage.inputTokens, 100)
     assert.equal(gptUsage.usage.cacheReadTokens, 200)
   })
+
+  it('exposes reasoning efforts, metadata, and filters non-text models from OpenDesign /v1/models', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: [],
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      fetchImpl: async () => Response.json({
+        data: [
+          {
+            id: 'deepseek-v4.1-flash-eco',
+            architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+            metadata: { context_limit: 1048000, output_budget: 128000 },
+            enabled: true,
+          },
+          {
+            id: 'magi-2',
+            architecture: { input_modalities: ['text', 'image'], output_modalities: ['video'] },
+            enabled: true,
+          },
+        ],
+      }),
+    })
+
+    const list = await adapter.listModels('opendesign')
+    assert.deepEqual(list.map(m => m.id), ['deepseek-v4.1-flash-eco'])
+
+    const resolved = await adapter.resolveModel('opendesign', 'deepseek-v4.1-flash-eco')
+    assert.equal(resolved.context?.contextWindow, 1048000)
+    assert.equal(resolved.defaultMaxTokens, 128000)
+    assert.deepEqual(resolved.inputModalities, ['text'])
+    assert.deepEqual(
+      resolved.reasoning?.efforts.map(e => e.id),
+      ['off', 'low', 'medium', 'high', 'max'],
+    )
+    assert.equal(resolved.reasoning?.defaultEffort, 'high')
+  })
 })

@@ -13,7 +13,7 @@ import type { ModelConfigEntry, PluginOptions, ProtocolKind } from './config.ts'
 import { resolveProtocolForRequest, resolveSubscriptionBaseUrl } from './config.ts'
 import type { QuotaManager, ResolveSecret } from './quota.ts'
 import type { SubscriptionRouter } from './router.ts'
-import { discoverUnifiedModels, PROVIDER_ID } from './protocols/discovery.ts'
+import { DEFAULT_REASONING_EFFORTS, discoverUnifiedModels, PROVIDER_ID } from './protocols/discovery.ts'
 import { streamOpenAiCompletions } from './protocols/openai-completions.ts'
 import { streamOpenAiResponses } from './protocols/openai-responses.ts'
 import { streamAnthropicMessages } from './protocols/anthropic-messages.ts'
@@ -101,6 +101,20 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       ?? options.defaultModels.find(m => m.id === model)
       ?? options.subscriptions.flatMap(s => s.models ?? []).find(m => m.id === model)
 
+    const efforts = meta?.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS
+    const effortLabels: Record<string, string> = {
+      off: 'Off',
+      low: 'Low',
+      medium: 'Medium',
+      high: 'High',
+      max: 'Max',
+    }
+    const defaultEffort = efforts.includes('high')
+      ? ('high' as ReasoningEffortId)
+      : efforts.length > 0
+        ? (efforts[0] as ReasoningEffortId)
+        : undefined
+
     const resolved: LlmResolvedModelInfo = {
       provider,
       id: model,
@@ -110,13 +124,14 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       ...(meta?.supportsImages
         ? { inputModalities: ['text', 'image'] }
         : { inputModalities: ['text'] }),
-      ...(meta?.reasoningEfforts && meta.reasoningEfforts.length > 0
+      ...(efforts.length > 0
         ? {
             reasoning: {
-              efforts: meta.reasoningEfforts.map(e => ({
+              efforts: efforts.map(e => ({
                 id: e as ReasoningEffortId,
-                name: e,
+                name: effortLabels[e] ?? e,
               })),
+              ...(defaultEffort !== undefined ? { defaultEffort } : {}),
             },
           }
         : {}),
