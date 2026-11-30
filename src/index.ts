@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { resolveCredentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-settings'
-import type {} from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-client-connection'
 import { Config, type PluginOptions } from './config.ts'
 import { QuotaManager } from './quota.ts'
 import { SubscriptionRouter } from './router.ts'
@@ -103,11 +103,11 @@ export function apply(ctx: Context, config: Config): void {
     },
   ])
 
-  // Expose live HTTP status/credential/test endpoints on WebServer when running in Web mode
-  ctx.inject(['webServer'], (webCtx) => {
-    webCtx.effect(
+  // Expose live HTTP/IPC status, credential, and test endpoints via dsh-client-connection
+  ctx.inject(['connection'], (connCtx) => {
+    connCtx.effect(
       () => registerHttpApi({
-        ctx: webCtx,
+        ctx: connCtx,
         getOptions,
         quotaManager,
         router,

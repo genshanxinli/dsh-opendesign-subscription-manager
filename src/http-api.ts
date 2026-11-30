@@ -1,9 +1,8 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-connection'
 import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
-import type { PluginOptions, SubscriptionConfigEntry } from './config.ts'
-import { resolveSubscriptionBaseUrl } from './config.ts'
-import type { QuotaManager, QuotaSnapshot } from './quota.ts'
+import { normalizeBaseUrl, resolveSubscriptionBaseUrl, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
+import { QuotaManager, type QuotaSnapshot } from './quota.ts'
 import type { SubscriptionRouter } from './router.ts'
 import type { OpenDesignLlmAdapter } from './adapter.ts'
 
@@ -60,16 +59,8 @@ export interface HttpApiDeps {
   unsetSecret: (ref: string) => Promise<void>
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    total += buf.length
-    if (total > 1024 * 1024) throw new Error('Request body too large')
-    chunks.push(buf)
-  }
-  const raw = Buffer.concat(chunks).toString('utf8').trim()
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const raw = (await request.text()).trim()
   if (!raw) return {}
   const parsed: unknown = JSON.parse(raw)
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -78,13 +69,18 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body)
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
   })
-  res.end(payload)
+}
+
+function optionalNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
 
 export async function buildStatusPayload(deps: HttpApiDeps): Promise<OpenDesignStatusPayload> {
@@ -147,112 +143,172 @@ export async function buildStatusPayload(deps: HttpApiDeps): Promise<OpenDesignS
 }
 
 export function registerHttpApi(deps: HttpApiDeps): () => void {
-  const webServer = deps.ctx.get('webServer')
-  if (!webServer) return () => {}
+  const connection = deps.ctx.get('connection')
+  if (!connection) return () => {}
 
-  return webServer.register({
-    kind: 'prefix',
-    path: '/api/opendesign',
-    auth: 'required',
-    handler: async (req, res) => {
-      const url = new URL(req.url ?? '/', 'http://opendesign.local')
-      const subpath = url.pathname.replace(/^\/api\/opendesign/, '') || '/'
-      try {
-        if (req.method === 'GET' && subpath === '/status') {
-          sendJson(res, 200, await buildStatusPayload(deps))
-          return
-        }
+  const wrap = (handler: (request: Request) => Promise<Response>) => async (request: Request): Promise<Response> => {
+    try {
+      return await handler(request)
+    } catch (error) {
+      return jsonResponse(500, {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
 
-        if (req.method === 'POST' && subpath === '/refresh') {
-          const body = await readJsonBody(req)
-          const subId = typeof body.subscriptionId === 'string' ? body.subscriptionId : undefined
-          const options = deps.getOptions()
-          if (subId) {
-            const sub = options.subscriptions.find(s => s.id === subId)
-            if (!sub) {
-              sendJson(res, 404, { error: `Subscription "${subId}" not found` })
-              return
-            }
-            deps.router.clearCooldown(sub.id)
-            await deps.quotaManager.refreshOne(sub, options)
-          } else {
-            await deps.quotaManager.refreshAll(options)
-          }
-          deps.adapter.invalidateModelCache()
-          await deps.adapter.refreshModels()
-          deps.ctx.emit('llm/models-updated', 'opendesign')
-          sendJson(res, 200, await buildStatusPayload(deps))
-          return
-        }
+  const disposers = [
+    connection.fetch.register({
+      path: '/api/opendesign.status',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: wrap(async () => jsonResponse(200, await buildStatusPayload(deps))),
+    }),
 
-        if (req.method === 'POST' && subpath === '/clear-cooldown') {
-          const body = await readJsonBody(req)
-          const subId = typeof body.subscriptionId === 'string' ? body.subscriptionId : undefined
-          if (!subId) {
-            sendJson(res, 400, { error: 'subscriptionId is required' })
-            return
-          }
-          deps.router.clearCooldown(subId)
-          sendJson(res, 200, await buildStatusPayload(deps))
-          return
-        }
-
-        if (req.method === 'POST' && subpath === '/credentials') {
-          const body = await readJsonBody(req)
-          const ref = typeof body.ref === 'string' ? body.ref.trim() : ''
-          const value = typeof body.value === 'string' ? body.value.trim() : ''
-          if (!ref) {
-            sendJson(res, 400, { error: 'ref is required' })
-            return
-          }
-          if (!value) {
-            await deps.unsetSecret(ref)
-          } else {
-            await deps.setSecret(ref, value)
-          }
-          deps.adapter.invalidateModelCache()
-          sendJson(res, 200, { ok: true, ref, configured: Boolean(value) })
-          return
-        }
-
-        if (req.method === 'POST' && subpath === '/test') {
-          const body = await readJsonBody(req)
-          const subId = typeof body.subscriptionId === 'string' ? body.subscriptionId : ''
-          const options = deps.getOptions()
+    connection.fetch.register({
+      path: '/api/opendesign.refresh',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        const body = await readJsonBody(request)
+        const subId = optionalNonEmptyString(body.subscriptionId)
+        const options = deps.getOptions()
+        if (subId) {
           const sub = options.subscriptions.find(s => s.id === subId)
-          if (!sub) {
-            sendJson(res, 404, { error: `Subscription "${subId}" not found` })
-            return
-          }
-          const apiKey = await deps.resolveSecret(sub.apiKeyRef)
-          if (!apiKey) {
-            sendJson(res, 400, { ok: false, error: `API key "${sub.apiKeyRef}" is not configured` })
-            return
-          }
-          const baseUrl = resolveSubscriptionBaseUrl(sub, options)
-          const modelsRes = await fetch(`${baseUrl}/models`, {
-            headers: {
-              ...attributionHeaders(),
-              accept: 'application/json',
-              authorization: `Bearer ${apiKey}`,
-              'x-api-key': apiKey,
+          if (!sub) return jsonResponse(404, { error: `Subscription "${subId}" not found` })
+          deps.router.clearCooldown(sub.id)
+          await deps.quotaManager.refreshOne(sub, options)
+        } else {
+          await deps.quotaManager.refreshAll(options)
+        }
+        deps.adapter.invalidateModelCache()
+        await deps.adapter.refreshModels()
+        deps.ctx.emit('llm/models-updated', 'opendesign')
+        return jsonResponse(200, await buildStatusPayload(deps))
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.clear-cooldown',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        const body = await readJsonBody(request)
+        const subId = optionalNonEmptyString(body.subscriptionId)
+        if (!subId) return jsonResponse(400, { error: 'subscriptionId is required' })
+        deps.router.clearCooldown(subId)
+        return jsonResponse(200, await buildStatusPayload(deps))
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.credentials',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        const body = await readJsonBody(request)
+        const ref = optionalNonEmptyString(body.ref) ?? ''
+        const value = optionalNonEmptyString(body.value) ?? ''
+        if (!ref) return jsonResponse(400, { error: 'ref is required' })
+        if (!value) {
+          await deps.unsetSecret(ref)
+        } else {
+          await deps.setSecret(ref, value)
+        }
+        deps.adapter.invalidateModelCache()
+        return jsonResponse(200, { ok: true, ref, configured: Boolean(value) })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.test',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        const body = await readJsonBody(request)
+        const options = deps.getOptions()
+        const subId = optionalNonEmptyString(body.subscriptionId)
+        const savedSub = subId ? options.subscriptions.find(s => s.id === subId) : undefined
+
+        const draftApiKey = optionalNonEmptyString(body.apiKey)
+        const draftSessionToken = optionalNonEmptyString(body.sessionToken)
+        const apiKeyRef = optionalNonEmptyString(body.apiKeyRef) ?? savedSub?.apiKeyRef
+        const baseUrl = normalizeBaseUrl(
+          optionalNonEmptyString(body.baseUrl)
+          ?? (savedSub ? resolveSubscriptionBaseUrl(savedSub, options) : options.defaultBaseUrl),
+        )
+
+        const apiKey = draftApiKey ?? (apiKeyRef ? await deps.resolveSecret(apiKeyRef) : undefined)
+        if (!apiKey) {
+          return jsonResponse(400, {
+            ok: false,
+            error: apiKeyRef
+              ? `API key "${apiKeyRef}" is not configured yet — enter an API key first`
+              : 'Enter an API key first',
+          })
+        }
+
+        const modelsRes = await fetch(`${baseUrl}/models`, {
+          headers: {
+            ...attributionHeaders(),
+            accept: 'application/json',
+            authorization: `Bearer ${apiKey}`,
+            'x-api-key': apiKey,
+          },
+        })
+        let upstreamError: string | undefined
+        let modelCount = 0
+        if (!modelsRes.ok) {
+          const errText = await modelsRes.text().catch(() => '')
+          upstreamError = `HTTP ${modelsRes.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`
+        } else {
+          const data = await modelsRes.json().catch(() => undefined) as { data?: unknown[] } | undefined
+          modelCount = Array.isArray(data?.data) ? data.data.length : 0
+        }
+
+        const testSub: SubscriptionConfigEntry = {
+          id: savedSub?.id ?? subId ?? 'draft-test',
+          name: savedSub?.name ?? 'Draft',
+          enabled: true,
+          apiKeyRef: apiKeyRef ?? '__draft__',
+          baseUrl,
+          weight: savedSub?.weight ?? 100,
+          workspaceId: optionalNonEmptyString(body.workspaceId) ?? savedSub?.workspaceId,
+          sessionTokenRef: optionalNonEmptyString(body.sessionTokenRef) ?? savedSub?.sessionTokenRef,
+          quotaUrl: optionalNonEmptyString(body.quotaUrl) ?? savedSub?.quotaUrl,
+        }
+
+        let quotaSnap: QuotaSnapshot
+        if (draftSessionToken) {
+          const tempQm = new QuotaManager({
+            resolveSecret: async (ref) => {
+              if (ref === testSub.sessionTokenRef || ref === testSub.apiKeyRef) return draftSessionToken
+              return deps.resolveSecret(ref)
             },
           })
-          const quotaSnap = await deps.quotaManager.refreshOne(sub, options)
-          sendJson(res, 200, {
-            ok: modelsRes.ok,
-            inferenceStatus: modelsRes.status,
-            quota: quotaSnap,
-          })
-          return
+          quotaSnap = await tempQm.refreshOne(testSub, options)
+        } else if (savedSub) {
+          quotaSnap = await deps.quotaManager.refreshOne(testSub, options)
+        } else {
+          quotaSnap = {
+            subscriptionId: testSub.id,
+            status: 'unconfigured',
+            remainingRatio: 1,
+            source: 'none',
+          }
         }
 
-        sendJson(res, 404, { error: 'Not found' })
-      } catch (error) {
-        sendJson(res, 500, {
-          error: error instanceof Error ? error.message : String(error),
+        return jsonResponse(200, {
+          ok: modelsRes.ok,
+          inferenceStatus: modelsRes.status,
+          modelCount,
+          ...(upstreamError ? { error: upstreamError } : {}),
+          quota: quotaSnap,
         })
-      }
-    },
-  })
+      }),
+    }),
+  ]
+
+  return () => {
+    for (const dispose of disposers) void dispose()
+  }
 }

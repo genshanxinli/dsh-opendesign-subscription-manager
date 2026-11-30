@@ -150,6 +150,20 @@ function formatRatioPercent(ratio: number): string {
   return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`
 }
 
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data?: T; text?: string }> {
+  const res = await fetch(url, init)
+  const text = await res.text()
+  if (!text.trim()) {
+    return { ok: res.ok, status: res.status }
+  }
+  try {
+    const data = JSON.parse(text) as T
+    return { ok: res.ok, status: res.status, data }
+  } catch {
+    return { ok: false, status: res.status, text: text.slice(0, 200) }
+  }
+}
+
 export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
   const { view = 'page', form, t, storeCredential } = props
 
@@ -185,10 +199,10 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
 
   const loadStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/opendesign/status', { cache: 'no-store' })
-      if (!res.ok) return
-      const payload = (await res.json()) as StatusPayload
-      setStatus(payload)
+      const res = await fetchJson<StatusPayload>('api/opendesign.status', { cache: 'no-store' })
+      if (res.ok && res.data) {
+        setStatus(res.data)
+      }
     } catch {
       // ignore transient offline state
     }
@@ -256,12 +270,12 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
         if (inputs?.apiKey?.trim()) {
           const err = await storeCredential(sub.apiKeyRef, inputs.apiKey.trim())
           if (err) {
-            const res = await fetch('/api/opendesign/credentials', {
+            const res = await fetchJson<{ error?: string }>('api/opendesign.credentials', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ ref: sub.apiKeyRef, value: inputs.apiKey.trim() }),
             })
-            if (!res.ok) throw new Error(err)
+            if (!res.ok) throw new Error(res.data?.error ?? res.text ?? err)
           }
         }
         if (inputs?.sessionToken?.trim()) {
@@ -269,12 +283,12 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           sub.sessionTokenRef = tokenRef
           const err = await storeCredential(tokenRef, inputs.sessionToken.trim())
           if (err) {
-            const res = await fetch('/api/opendesign/credentials', {
+            const res = await fetchJson<{ error?: string }>('api/opendesign.credentials', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ ref: tokenRef, value: inputs.sessionToken.trim() }),
             })
-            if (!res.ok) throw new Error(err)
+            if (!res.ok) throw new Error(res.data?.error ?? res.text ?? err)
           }
         }
       }
@@ -314,7 +328,11 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
       setSecretInputs({})
       setDirty(false)
       setNotice({ kind: 'ok', text: t('saveSuccess') })
-      await fetch('/api/opendesign/refresh', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => undefined)
+      await fetchJson('api/opendesign.refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      }).catch(() => undefined)
       await loadStatus()
     } catch (error) {
       setNotice({ kind: 'err', text: `${t('saveFailed')}: ${error instanceof Error ? error.message : String(error)}` })
@@ -325,34 +343,54 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
 
   const handleRefreshAll = async () => {
     setRefreshing(true)
+    setNotice(null)
     try {
-      const res = await fetch('/api/opendesign/refresh', {
+      const res = await fetchJson<StatusPayload & { error?: string }>('api/opendesign.refresh', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',
       })
-      if (res.ok) {
-        setStatus((await res.json()) as StatusPayload)
+      if (res.ok && res.data) {
+        setStatus(res.data)
+      } else {
+        setNotice({
+          kind: 'err',
+          text: res.data?.error ?? (res.text ? `HTTP ${res.status}: ${res.text}` : `HTTP ${res.status}`),
+        })
       }
+    } catch (error) {
+      setNotice({ kind: 'err', text: error instanceof Error ? error.message : String(error) })
     } finally {
       setRefreshing(false)
     }
   }
 
-  const handleTest = async (subId: string) => {
-    setTestingId(subId)
+  const handleTest = async (sub: SubscriptionConfigDraft) => {
+    setTestingId(sub.id)
     setNotice(null)
     try {
-      const res = await fetch('/api/opendesign/test', {
+      const secDraft = secretInputs[sub.id] ?? {}
+      const res = await fetchJson<{ ok?: boolean; inferenceStatus?: number; modelCount?: number; error?: string }>('api/opendesign.test', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ subscriptionId: subId }),
+        body: JSON.stringify({
+          subscriptionId: sub.id,
+          apiKeyRef: sub.apiKeyRef,
+          ...(secDraft.apiKey?.trim() ? { apiKey: secDraft.apiKey.trim() } : {}),
+          ...(sub.baseUrl?.trim() ? { baseUrl: sub.baseUrl.trim() } : { baseUrl: draft.defaultBaseUrl.trim() }),
+          ...(sub.workspaceId?.trim() ? { workspaceId: sub.workspaceId.trim() } : {}),
+          ...(sub.sessionTokenRef?.trim() ? { sessionTokenRef: sub.sessionTokenRef.trim() } : {}),
+          ...(secDraft.sessionToken?.trim() ? { sessionToken: secDraft.sessionToken.trim() } : {}),
+          ...(sub.quotaUrl?.trim() ? { quotaUrl: sub.quotaUrl.trim() } : {}),
+        }),
       })
-      const data = (await res.json()) as { ok?: boolean; inferenceStatus?: number; error?: string }
-      if (data.ok) {
-        setNotice({ kind: 'ok', text: `${t('testPassed')} (HTTP ${data.inferenceStatus ?? 200})` })
+      if (res.ok && res.data?.ok) {
+        const countText = res.data.modelCount !== undefined ? `, ${res.data.modelCount} models` : ''
+        setNotice({ kind: 'ok', text: `${t('testPassed')} (HTTP ${res.data.inferenceStatus ?? 200}${countText})` })
       } else {
-        setNotice({ kind: 'err', text: `${t('testFailed')}: ${data.error ?? `HTTP ${data.inferenceStatus ?? res.status}`}` })
+        const detail = res.data?.error
+          ?? (res.text ? `HTTP ${res.status} (${res.text})` : `HTTP ${res.data?.inferenceStatus ?? res.status}`)
+        setNotice({ kind: 'err', text: `${t('testFailed')}: ${detail}` })
       }
       await loadStatus()
     } catch (error) {
@@ -363,12 +401,12 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
   }
 
   const handleClearCooldown = async (subId: string) => {
-    const res = await fetch('/api/opendesign/clear-cooldown', {
+    const res = await fetchJson<StatusPayload>('api/opendesign.clear-cooldown', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ subscriptionId: subId }),
     })
-    if (res.ok) setStatus((await res.json()) as StatusPayload)
+    if (res.ok && res.data) setStatus(res.data)
   }
 
   const totalEffectiveWeight = (status?.subscriptions ?? []).reduce((sum, s) => sum + s.effectiveWeight, 0)
@@ -516,7 +554,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
                   <button
                     type="button"
                     style={btnStyle}
-                    onClick={() => handleTest(sub.id)}
+                    onClick={() => handleTest(sub)}
                     disabled={testingId === sub.id}
                   >
                     {testingId === sub.id ? t('testing') : t('testSub')}

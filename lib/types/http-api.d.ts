@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { type LlmModelInfo } from '@deepseek-ai/dsh-llm';
-import type { PluginOptions } from './config.ts';
-import type { QuotaManager, QuotaSnapshot } from './quota.ts';
+import { type PluginOptions } from './config.ts';
+import { QuotaManager, type QuotaSnapshot } from './quota.ts';
 import type { SubscriptionRouter } from './router.ts';
 import type { OpenDesignLlmAdapter } from './adapter.ts';
 export interface SubscriptionStatusView {
