@@ -36,8 +36,13 @@ export interface PluginOptions {
     subscriptions: SubscriptionConfigEntry[];
 }
 export declare const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[];
-export declare const Config: z<PluginOptions>;
-export type Config = PluginOptions;
+export type Config = {
+    [K in keyof PluginOptions]: PluginOptions[K] | {
+        get(): PluginOptions[K];
+    };
+};
+export declare const Config: z<Config>;
+export declare function readPluginOptions(config: Config | PluginOptions): PluginOptions;
 export declare function normalizeBaseUrl(url: string): string;
 export declare function resolveSubscriptionBaseUrl(sub: SubscriptionConfigEntry, options: PluginOptions): string;
 export declare function resolveProtocolForRequest(sub: SubscriptionConfigEntry, modelId: string, options: PluginOptions): ProtocolKind;

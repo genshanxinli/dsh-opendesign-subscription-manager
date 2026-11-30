@@ -99,20 +99,45 @@ export const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[] = [
   },
 ]
 
-export const Config = z.object({
-  providerName: z.string().default('OpenDesign'),
-  defaultBaseUrl: z.string().default('https://amr-link.open-design.ai/v1'),
-  defaultProtocol: ProtocolSchema.default('openai-completions'),
-  quotaApiBaseUrl: z.string().default('https://amr-api.open-design.ai'),
-  cacheTtlMs: z.number().min(5000).default(300_000),
-  cooldownBaseMs: z.number().min(1000).default(60_000),
-  cooldownMaxMs: z.number().min(5000).default(900_000),
-  quotaPollIntervalMs: z.number().min(10_000).default(120_000),
-  defaultModels: z.array(ModelConfigSchema).default(DEFAULT_OPENDESIGN_MODELS),
-  subscriptions: z.array(SubscriptionConfigSchema).default([]),
-}) as z<PluginOptions>
+export type Config = {
+  [K in keyof PluginOptions]: PluginOptions[K] | { get(): PluginOptions[K] }
+}
 
-export type Config = PluginOptions
+export const Config = z.object({
+  providerName: z.string().default('OpenDesign').volatile(),
+  defaultBaseUrl: z.string().default('https://amr-link.open-design.ai/v1').volatile(),
+  defaultProtocol: ProtocolSchema.default('openai-completions').volatile(),
+  quotaApiBaseUrl: z.string().default('https://amr-api.open-design.ai').volatile(),
+  cacheTtlMs: z.number().min(5000).default(300_000).volatile(),
+  cooldownBaseMs: z.number().min(1000).default(60_000).volatile(),
+  cooldownMaxMs: z.number().min(5000).default(900_000).volatile(),
+  quotaPollIntervalMs: z.number().min(10_000).default(120_000).volatile(),
+  defaultModels: z.array(ModelConfigSchema).default(DEFAULT_OPENDESIGN_MODELS).volatile(),
+  subscriptions: z.array(SubscriptionConfigSchema).default([]).volatile(),
+}) as unknown as z<Config>
+
+function unwrapVolatile<T>(value: T | { get: () => T }): T {
+  if (value !== null && typeof value === 'object' && 'get' in value && typeof (value as { get?: unknown }).get === 'function') {
+    return (value as { get: () => T }).get()
+  }
+  return value as T
+}
+
+export function readPluginOptions(config: Config | PluginOptions): PluginOptions {
+  const c = config as Record<string, unknown>
+  return {
+    providerName: unwrapVolatile(c.providerName as string),
+    defaultBaseUrl: unwrapVolatile(c.defaultBaseUrl as string),
+    defaultProtocol: unwrapVolatile(c.defaultProtocol as ProtocolKind),
+    quotaApiBaseUrl: unwrapVolatile(c.quotaApiBaseUrl as string),
+    cacheTtlMs: unwrapVolatile(c.cacheTtlMs as number),
+    cooldownBaseMs: unwrapVolatile(c.cooldownBaseMs as number),
+    cooldownMaxMs: unwrapVolatile(c.cooldownMaxMs as number),
+    quotaPollIntervalMs: unwrapVolatile(c.quotaPollIntervalMs as number),
+    defaultModels: unwrapVolatile(c.defaultModels as ModelConfigEntry[]) ?? DEFAULT_OPENDESIGN_MODELS,
+    subscriptions: unwrapVolatile(c.subscriptions as SubscriptionConfigEntry[]) ?? [],
+  }
+}
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '')

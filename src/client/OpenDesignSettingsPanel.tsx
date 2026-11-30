@@ -321,7 +321,13 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
       )
 
       if (!ok) {
-        setNotice({ kind: 'err', text: t('saveFailed') })
+        const snap = form.getSnapshot()
+        const reason = snap.status !== 'ready'
+          ? `form status=${snap.status}`
+          : !snap.writable
+            ? 'settings are read-only'
+            : 'host rejected values or revision conflict'
+        setNotice({ kind: 'err', text: `${t('saveFailed')} (${reason})` })
         return
       }
 

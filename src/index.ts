@@ -3,7 +3,7 @@ import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { resolveCredentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-client-connection'
-import { Config, type PluginOptions } from './config.ts'
+import { Config, readPluginOptions, type PluginOptions } from './config.ts'
 import { QuotaManager } from './quota.ts'
 import { SubscriptionRouter } from './router.ts'
 import { OpenDesignLlmAdapter } from './adapter.ts'
@@ -29,7 +29,7 @@ export const inject = ['llm']
 
 export function apply(ctx: Context, config: Config): void {
   const settingsNs = ctx.fiber.entry?.options.id ?? name
-  const getOptions = (): PluginOptions => config
+  const getOptions = (): PluginOptions => readPluginOptions(config)
 
   const toRef = (ref: string): CredentialRef => ref as CredentialRef
 
@@ -97,7 +97,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.llm.registerConfigurableProviders([
     {
       provider: PROVIDER_ID,
-      displayName: config.providerName || 'OpenDesign',
+      displayName: getOptions().providerName || 'OpenDesign',
       settingsNs,
       settingsPath: [],
     },
