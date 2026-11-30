@@ -3,6 +3,15 @@ import { normalizeBaseUrl } from './config.ts'
 
 export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_error' | 'error'
 
+export interface QuotaWindowSnapshot {
+  readonly label: string
+  readonly durationSeconds?: number
+  readonly remainingRatio: number
+  readonly remainingCredits?: number
+  readonly limitCredits?: number
+  readonly resetsAt?: number
+}
+
 export interface QuotaSnapshot {
   readonly subscriptionId: string
   readonly status: QuotaStatus
@@ -13,6 +22,9 @@ export interface QuotaSnapshot {
   /** Total/limit balance/credits when reported by remote API. */
   readonly limitAmount?: number
   readonly currency?: string
+  readonly planTier?: string
+  readonly balanceUsd?: number
+  readonly windows?: readonly QuotaWindowSnapshot[]
   readonly windowLabel?: string
   readonly resetAt?: number
   readonly lastUpdatedAt?: number
@@ -59,13 +71,81 @@ function pickString(obj: Record<string, unknown>, keys: readonly string[]): stri
   return undefined
 }
 
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const asNum = Number(value)
+    if (Number.isFinite(asNum)) {
+      return asNum < 1e12 ? asNum * 1000 : asNum
+    }
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
+}
+
+function formatWindowLabel(win: Record<string, unknown>): string {
+  const explicit = pickString(win, ['label', 'name', 'window', 'period'])
+  if (explicit) return explicit
+  const durationSeconds = pickNumber(win, ['durationSeconds', 'windowSeconds'])
+  if (durationSeconds !== undefined && durationSeconds > 0) {
+    if (durationSeconds % 86400 === 0) return `${durationSeconds / 86400}d`
+    if (durationSeconds % 3600 === 0) return `${durationSeconds / 3600}h`
+    return `${Math.round(durationSeconds / 60)}m`
+  }
+  return 'window'
+}
+
 /**
- * Parse OpenDesign wallet/balance, billing/preflight, or generic quota JSON payloads.
- * Supports:
- * - `{ balance, limit }` / `{ remaining, total }` / `{ available, quota }`
- * - `{ data: { ... } }` envelopes
- * - `{ windows: [{ name, remainingRatio | used, limit, resetAt }] }`
- * - `{ allowed: false }` or `remaining <= 0` -> ratio 0
+ * Format a stored session token or cookie string into a valid HTTP `Cookie` header.
+ * Note: Better-Auth session tokens frequently end with base64 `=` padding, so
+ * checking `token.includes('=')` alone is unsafe and breaks bare tokens.
+ */
+export function formatSessionCookieHeader(token: string): string {
+  const trimmed = token.trim()
+  if (/^(?:__Secure-)?better-auth\.session_token=/i.test(trimmed) || trimmed.includes(';')) {
+    return trimmed
+  }
+  const encoded = trimmed.includes('%') ? trimmed : encodeURIComponent(trimmed)
+  return `__Secure-better-auth.session_token=${encoded}`
+}
+
+function parseWindowEntries(windowsRaw: unknown): QuotaWindowSnapshot[] {
+  if (!Array.isArray(windowsRaw)) return []
+  const out: QuotaWindowSnapshot[] = []
+  for (const item of windowsRaw) {
+    const win = asRecord(item)
+    if (!win) continue
+    const durationSeconds = pickNumber(win, ['durationSeconds', 'windowSeconds'])
+    const limitCredits = pickNumber(win, ['limitCredits', 'limit', 'total', 'max'])
+    const usedCredits = pickNumber(win, ['usedCredits', 'used', 'consumed'])
+    let remainingCredits = pickNumber(win, ['remainingCredits', 'remaining', 'available'])
+    if (remainingCredits === undefined && limitCredits !== undefined && usedCredits !== undefined) {
+      remainingCredits = Math.max(0, limitCredits - usedCredits)
+    }
+    let ratio = pickNumber(win, ['remainingRatio', 'remaining_ratio'])
+    if (ratio !== undefined && ratio > 1 && ratio <= 100) ratio = ratio / 100
+    if (ratio === undefined && remainingCredits !== undefined && limitCredits !== undefined && limitCredits > 0) {
+      ratio = remainingCredits / limitCredits
+    }
+    if (ratio === undefined) continue
+    const resetsAt = parseTimestampMs(win.resetsAt ?? win.resetAt ?? win.reset_at)
+    out.push({
+      label: formatWindowLabel(win),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      remainingRatio: clampRatio(ratio),
+      ...(remainingCredits !== undefined ? { remainingCredits } : {}),
+      ...(limitCredits !== undefined ? { limitCredits } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+    })
+  }
+  return out
+}
+
+/**
+ * Parse OpenDesign wallet/balance, billing/preflight (`codingPlan`), or generic quota JSON payloads.
  */
 export function parseRemoteQuotaPayload(
   subscriptionId: string,
@@ -82,6 +162,15 @@ export function parseRemoteQuotaPayload(
     ...walletData,
     ...preflightData,
   }
+
+  const balanceUsd = pickNumber(combined, ['balanceUsd', 'walletBalanceUsd'])
+  const codingPlan = asRecord(combined.codingPlan)
+  const planTier = codingPlan ? pickString(codingPlan, ['tier', 'plan', 'name']) : undefined
+  const codingPlanEligible = codingPlan?.eligible === true
+  const codingWindows = parseWindowEntries(codingPlan?.windows)
+  const genericWindows = codingWindows.length > 0
+    ? codingWindows
+    : parseWindowEntries(combined.windows ?? combined.quotas ?? combined.limits)
 
   let remainingAmount = pickNumber(combined, [
     'remaining', 'remainingBalance', 'remainingCredits', 'available', 'availableCredits',
@@ -104,40 +193,28 @@ export function parseRemoteQuotaPayload(
     ratio = ratio / 100
   }
 
-  // Check rolling windows (e.g. 5h / 7d coding plan quotas) and take the tightest remaining ratio.
   let windowLabel: string | undefined
   let resetAt: number | undefined
-  const windowsRaw = combined.windows ?? combined.quotas ?? combined.limits
-  if (Array.isArray(windowsRaw) && windowsRaw.length > 0) {
-    let tightest = 1
-    for (const item of windowsRaw) {
-      const win = asRecord(item)
-      if (!win) continue
-      const wLimit = pickNumber(win, ['limit', 'total', 'max'])
-      const wUsed = pickNumber(win, ['used', 'consumed'])
-      let wRem = pickNumber(win, ['remaining', 'available'])
-      if (wRem === undefined && wLimit !== undefined && wUsed !== undefined) {
-        wRem = Math.max(0, wLimit - wUsed)
-      }
-      let wRatio = pickNumber(win, ['remainingRatio', 'remaining_ratio'])
-      if (wRatio === undefined && wRem !== undefined && wLimit !== undefined && wLimit > 0) {
-        wRatio = wRem / wLimit
-      }
-      if (wRatio !== undefined && wRatio < tightest) {
-        tightest = clampRatio(wRatio)
-        windowLabel = pickString(win, ['label', 'name', 'window', 'period'])
-        const rawReset = pickNumber(win, ['resetAt', 'resetsAt', 'reset_at'])
-        if (rawReset !== undefined) {
-          resetAt = rawReset < 1e12 ? rawReset * 1000 : rawReset
-        }
-      }
+
+  if (genericWindows.length > 0) {
+    let tightest = genericWindows[0]!
+    for (const w of genericWindows) {
+      if (w.remainingRatio < tightest.remainingRatio) tightest = w
     }
-    ratio = ratio === undefined ? tightest : Math.min(clampRatio(ratio), tightest)
+    windowLabel = tightest.label
+    resetAt = tightest.resetsAt
+    ratio = ratio === undefined ? tightest.remainingRatio : Math.min(clampRatio(ratio), tightest.remainingRatio)
+    if (codingPlanEligible && remainingAmount === undefined && tightest.remainingCredits !== undefined) {
+      remainingAmount = tightest.remainingCredits
+      limitAmount = tightest.limitCredits
+    }
   }
 
   if (ratio === undefined) {
     if (remainingAmount !== undefined && limitAmount !== undefined && limitAmount > 0) {
       ratio = remainingAmount / limitAmount
+    } else if (balanceUsd !== undefined) {
+      ratio = balanceUsd > 0 ? 1 : 0
     } else if (remainingAmount !== undefined) {
       ratio = remainingAmount > 0 ? 1 : 0
     } else {
@@ -146,13 +223,14 @@ export function parseRemoteQuotaPayload(
   }
 
   if (combined.allowed === false || combined.exhausted === true) {
-    ratio = 0
+    if (!codingPlanEligible || genericWindows.every(w => w.remainingRatio <= 0)) {
+      ratio = 0
+    }
   }
 
-  const currency = pickString(combined, ['currency', 'unit'])
-  const rawReset = pickNumber(combined, ['resetAt', 'resetsAt', 'reset_at'])
-  if (resetAt === undefined && rawReset !== undefined) {
-    resetAt = rawReset < 1e12 ? rawReset * 1000 : rawReset
+  const currency = pickString(combined, ['currency', 'unit']) ?? (balanceUsd !== undefined && !codingPlanEligible ? 'USD' : undefined)
+  if (resetAt === undefined) {
+    resetAt = parseTimestampMs(combined.resetsAt ?? combined.resetAt ?? combined.reset_at)
   }
 
   return {
@@ -162,6 +240,9 @@ export function parseRemoteQuotaPayload(
     ...(remainingAmount === undefined ? {} : { remainingAmount }),
     ...(limitAmount === undefined ? {} : { limitAmount }),
     ...(currency === undefined ? {} : { currency }),
+    ...(planTier === undefined ? {} : { planTier }),
+    ...(balanceUsd === undefined ? {} : { balanceUsd }),
+    ...(genericWindows.length > 0 ? { windows: genericWindows } : {}),
     ...(windowLabel === undefined ? {} : { windowLabel }),
     ...(resetAt === undefined ? {} : { resetAt }),
     lastUpdatedAt: now,
@@ -198,10 +279,6 @@ export class QuotaManager {
     this.snapshots.set(snapshot.subscriptionId, snapshot)
   }
 
-  /**
-   * Update runtime rate-limit/remaining ratio from inference response headers
-   * when remote account quota is not configured.
-   */
   observeResponseHeaders(subscriptionId: string, headers: Headers): void {
     const remainingStr = headers.get('x-ratelimit-remaining-requests')
       ?? headers.get('x-ratelimit-remaining-tokens')
@@ -217,7 +294,6 @@ export class QuotaManager {
 
     const existing = this.snapshots.get(subscriptionId)
     if (existing?.source === 'remote' && existing.status === 'ok') {
-      // Keep authoritative remote balance if available, unless headers hit 0.
       if (remaining > 0) return
     }
 
@@ -290,10 +366,7 @@ export class QuotaManager {
         ? `Bearer ${token}`
         : token
     } else if (hasTokenRef) {
-      headers.cookie = token.includes('__Secure-better-auth.session_token=')
-        ? token
-        : `__Secure-better-auth.session_token=${token}`
-      headers.authorization = `Bearer ${token}`
+      headers.cookie = formatSessionCookieHeader(token)
     } else {
       headers.authorization = `Bearer ${token}`
     }
@@ -358,6 +431,9 @@ export class QuotaManager {
         remainingRatio: previous?.remainingRatio ?? 1,
         ...(previous?.remainingAmount === undefined ? {} : { remainingAmount: previous.remainingAmount }),
         ...(previous?.limitAmount === undefined ? {} : { limitAmount: previous.limitAmount }),
+        ...(previous?.planTier === undefined ? {} : { planTier: previous.planTier }),
+        ...(previous?.balanceUsd === undefined ? {} : { balanceUsd: previous.balanceUsd }),
+        ...(previous?.windows === undefined ? {} : { windows: previous.windows }),
         lastUpdatedAt: now,
         source: previous?.source ?? 'none',
         error: error instanceof Error ? error.message : String(error),

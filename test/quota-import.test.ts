@@ -35,22 +35,25 @@ describe('quota-import', () => {
     assert.equal(bareRes.sessionToken, 'bare_token_value')
   })
 
-  it('auto-discovers workspaces from /api/v1/workspaces', async () => {
+  it('auto-discovers workspaces from real OpenDesign items shape', async () => {
     const list = await discoverWorkspaces(
       'https://amr-api.open-design.ai',
-      'sess_tok',
-      async (url) => {
+      'sess_tok_with_padding=',
+      async (url, init) => {
         assert.equal(String(url), 'https://amr-api.open-design.ai/api/v1/workspaces')
+        const h = new Headers(init?.headers)
+        assert.match(h.get('cookie') ?? '', /^__Secure-better-auth\.session_token=/)
+        assert.equal(h.get('authorization'), null)
         return Response.json({
-          data: [
-            { id: 'ws_personal', name: 'Personal' },
-            { id: 'ws_team', name: 'Team' },
+          items: [
+            { workspaceId: 'ws_team', workspaceName: 'Team', isDefault: false },
+            { workspaceId: 'ws_personal', workspaceName: 'Personal', isDefault: true },
           ],
         })
       },
     )
     assert.deepEqual(list, [
-      { id: 'ws_personal', name: 'Personal' },
+      { id: 'ws_personal', name: 'Personal', isDefault: true },
       { id: 'ws_team', name: 'Team' },
     ])
   })

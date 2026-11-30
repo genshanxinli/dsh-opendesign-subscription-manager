@@ -30,12 +30,24 @@ export interface PluginConfigDraft {
   subscriptions: SubscriptionConfigDraft[]
 }
 
+interface QuotaWindowView {
+  label: string
+  durationSeconds?: number
+  remainingRatio: number
+  remainingCredits?: number
+  limitCredits?: number
+  resetsAt?: number
+}
+
 interface QuotaStatusView {
   status: 'ok' | 'unconfigured' | 'auth_error' | 'error'
   remainingRatio: number
   remainingAmount?: number
   limitAmount?: number
   currency?: string
+  planTier?: string
+  balanceUsd?: number
+  windows?: QuotaWindowView[]
   windowLabel?: string
   source: 'remote' | 'headers' | 'none'
   error?: string
@@ -148,6 +160,24 @@ function makeSubId(): string {
 
 function formatRatioPercent(ratio: number): string {
   return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`
+}
+
+function formatResetCountdown(resetsAt?: number): string | undefined {
+  if (!resetsAt) return undefined
+  const diffMs = resetsAt - Date.now()
+  if (diffMs <= 0) return '0m'
+  const totalMin = Math.round(diffMs / 60_000)
+  const days = Math.floor(totalMin / 1440)
+  const hours = Math.floor((totalMin % 1440) / 60)
+  const mins = totalMin % 60
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${mins}m`
+}
+
+function formatUsd(amount: number): string {
+  const sign = amount < 0 ? '-' : ''
+  return `${sign}$${Math.abs(amount).toFixed(2)}`
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data?: T; text?: string }> {
@@ -653,31 +683,71 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
 
               {/* Live Quota & Cache Telemetry */}
               {live && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px 10px', borderRadius: '6px', background: 'rgba(128,128,128,0.08)' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '8px 10px', borderRadius: '6px', background: 'rgba(128,128,128,0.08)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', flexWrap: 'wrap', gap: '8px' }}>
-                    <span>
-                      {live.quota.status === 'ok'
-                        ? `${t('quotaOk')}: ${formatRatioPercent(live.quota.remainingRatio)}${live.quota.remainingAmount !== undefined ? ` (${live.quota.remainingAmount}${live.quota.limitAmount !== undefined ? ` / ${live.quota.limitAmount}` : ''}${live.quota.currency ? ` ${live.quota.currency}` : ''})` : ''}`
-                        : live.quota.status === 'unconfigured'
-                          ? t('quotaUnconfigured')
-                          : live.quota.status === 'auth_error'
-                            ? `${t('quotaAuthError')}: ${live.quota.error ?? ''}`
-                            : `${t('quotaError')}: ${live.quota.error ?? ''}`}
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      {live.quota.planTier && (
+                        <span style={{ fontSize: '11px', fontWeight: 600, padding: '1px 6px', borderRadius: '4px', background: 'rgba(34, 197, 94, 0.16)', color: '#22c55e', textTransform: 'uppercase' }}>
+                          {live.quota.planTier}
+                        </span>
+                      )}
+                      <span>
+                        {live.quota.status === 'ok'
+                          ? `${t('quotaOk')}: ${formatRatioPercent(live.quota.remainingRatio)}`
+                          : live.quota.status === 'unconfigured'
+                            ? t('quotaUnconfigured')
+                            : live.quota.status === 'auth_error'
+                              ? `${t('quotaAuthError')}: ${live.quota.error ?? ''}`
+                              : `${t('quotaError')}: ${live.quota.error ?? ''}`}
+                      </span>
+                      {live.quota.balanceUsd !== undefined && (
+                        <span style={{ opacity: 0.78 }}>
+                          · Wallet {formatUsd(live.quota.balanceUsd)}
+                        </span>
+                      )}
                     </span>
                     <span>
                       {t('effectiveWeight')}: <strong>{live.effectiveWeight.toFixed(1)}</strong> ({sharePct}%)
                     </span>
                   </div>
-                  <div style={{ height: '6px', borderRadius: '3px', background: 'rgba(128,128,128,0.2)', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        height: '100%',
-                        width: formatRatioPercent(live.quota.remainingRatio),
-                        background: live.quota.remainingRatio > 0.25 ? '#22c55e' : live.quota.remainingRatio > 0.05 ? '#f59e0b' : '#ef4444',
-                        transition: 'width 0.2s ease',
-                      }}
-                    />
-                  </div>
+
+                  {live.quota.windows && live.quota.windows.length > 0 ? (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' }}>
+                      {live.quota.windows.map(win => {
+                        const resetStr = formatResetCountdown(win.resetsAt)
+                        return (
+                          <div key={win.label} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', opacity: 0.88 }}>
+                              <span><strong>{win.label}</strong>: {formatRatioPercent(win.remainingRatio)}</span>
+                              {resetStr && <span style={{ opacity: 0.7 }}>{resetStr}</span>}
+                            </div>
+                            <div style={{ height: '6px', borderRadius: '3px', background: 'rgba(128,128,128,0.2)', overflow: 'hidden' }}>
+                              <div
+                                style={{
+                                  height: '100%',
+                                  width: formatRatioPercent(win.remainingRatio),
+                                  background: win.remainingRatio > 0.25 ? '#22c55e' : win.remainingRatio > 0.05 ? '#f59e0b' : '#ef4444',
+                                  transition: 'width 0.2s ease',
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <div style={{ height: '6px', borderRadius: '3px', background: 'rgba(128,128,128,0.2)', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          height: '100%',
+                          width: formatRatioPercent(live.quota.remainingRatio),
+                          background: live.quota.remainingRatio > 0.25 ? '#22c55e' : live.quota.remainingRatio > 0.05 ? '#f59e0b' : '#ef4444',
+                          transition: 'width 0.2s ease',
+                        }}
+                      />
+                    </div>
+                  )}
+
                   <div style={{ display: 'flex', gap: '16px', fontSize: '11px', opacity: 0.8, flexWrap: 'wrap' }}>
                     <span>{t('pinnedSessions')}: {live.pinnedSessions}</span>
                     <span>{t('cacheHitRate')}: {Math.round(live.stats.cacheHitRatio * 100)}% (read {live.stats.cacheReadTokens})</span>

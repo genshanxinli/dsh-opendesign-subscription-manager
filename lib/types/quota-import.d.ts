@@ -1,6 +1,7 @@
 export interface DiscoveredWorkspace {
     readonly id: string;
     readonly name?: string;
+    readonly isDefault?: boolean;
 }
 export interface ParsedQuotaImport {
     readonly sessionToken?: string;

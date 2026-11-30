@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { DEFAULT_OPENDESIGN_MODELS, type PluginOptions, type SubscriptionConfigEntry } from '../src/config.ts'
-import { QuotaManager, parseRemoteQuotaPayload } from '../src/quota.ts'
+import { QuotaManager, formatSessionCookieHeader, parseRemoteQuotaPayload } from '../src/quota.ts'
 
 const BASE_OPTS: PluginOptions = {
   providerName: 'OpenDesign',
@@ -87,5 +87,53 @@ describe('QuotaManager', () => {
     assert.equal(snap.status, 'ok')
     assert.equal(snap.source, 'headers')
     assert.ok(Math.abs(snap.remainingRatio - 0.3) < 1e-9)
+  })
+
+  it('parses real OpenDesign codingPlan 5h/7d windows and negative balanceUsd accurately', () => {
+    const wallet = {
+      balanceUsd: '-0.0095',
+      workspaceId: 'ws_real',
+    }
+    const preflight = {
+      schemaVersion: 1,
+      balanceUsd: '-0.0095',
+      codingPlan: {
+        eligible: true,
+        tier: 'go',
+        windows: [
+          {
+            durationSeconds: 18000,
+            usedCredits: '15276',
+            limitCredits: '50000',
+            remainingCredits: '34724',
+            resetsAt: '2026-11-30T11:44:37.756Z',
+          },
+          {
+            durationSeconds: 604800,
+            usedCredits: '50000',
+            limitCredits: '200000',
+            remainingCredits: '150000',
+            resetsAt: '2026-12-01T11:44:37.756Z',
+          },
+        ],
+      },
+    }
+
+    const snap = parseRemoteQuotaPayload('sub-real', wallet, preflight, 1000)
+    assert.equal(snap.status, 'ok')
+    assert.equal(snap.planTier, 'go')
+    assert.equal(snap.balanceUsd, -0.0095)
+    assert.equal(snap.windows?.length, 2)
+    assert.equal(snap.windows?.[0]?.label, '5h')
+    assert.equal(snap.windows?.[1]?.label, '7d')
+    assert.ok(Math.abs((snap.windows?.[0]?.remainingRatio ?? 0) - 34724 / 50000) < 1e-6)
+    assert.ok(Math.abs((snap.windows?.[1]?.remainingRatio ?? 0) - 0.75) < 1e-6)
+    assert.ok(Math.abs(snap.remainingRatio - 34724 / 50000) < 1e-6)
+  })
+
+  it('formats base64-padded session tokens with __Secure-better-auth.session_token prefix', () => {
+    const tok = 'abc123.xyz+8TGSKweMx3mMC0LoXw='
+    const header = formatSessionCookieHeader(tok)
+    assert.equal(header, `__Secure-better-auth.session_token=${encodeURIComponent(tok)}`)
   })
 })

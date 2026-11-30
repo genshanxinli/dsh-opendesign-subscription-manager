@@ -1,5 +1,13 @@
 import type { PluginOptions, SubscriptionConfigEntry } from './config.ts';
 export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_error' | 'error';
+export interface QuotaWindowSnapshot {
+    readonly label: string;
+    readonly durationSeconds?: number;
+    readonly remainingRatio: number;
+    readonly remainingCredits?: number;
+    readonly limitCredits?: number;
+    readonly resetsAt?: number;
+}
 export interface QuotaSnapshot {
     readonly subscriptionId: string;
     readonly status: QuotaStatus;
@@ -10,6 +18,9 @@ export interface QuotaSnapshot {
     /** Total/limit balance/credits when reported by remote API. */
     readonly limitAmount?: number;
     readonly currency?: string;
+    readonly planTier?: string;
+    readonly balanceUsd?: number;
+    readonly windows?: readonly QuotaWindowSnapshot[];
     readonly windowLabel?: string;
     readonly resetAt?: number;
     readonly lastUpdatedAt?: number;
@@ -23,12 +34,13 @@ export interface QuotaManagerOptions {
     now?: () => number;
 }
 /**
- * Parse OpenDesign wallet/balance, billing/preflight, or generic quota JSON payloads.
- * Supports:
- * - `{ balance, limit }` / `{ remaining, total }` / `{ available, quota }`
- * - `{ data: { ... } }` envelopes
- * - `{ windows: [{ name, remainingRatio | used, limit, resetAt }] }`
- * - `{ allowed: false }` or `remaining <= 0` -> ratio 0
+ * Format a stored session token or cookie string into a valid HTTP `Cookie` header.
+ * Note: Better-Auth session tokens frequently end with base64 `=` padding, so
+ * checking `token.includes('=')` alone is unsafe and breaks bare tokens.
+ */
+export declare function formatSessionCookieHeader(token: string): string;
+/**
+ * Parse OpenDesign wallet/balance, billing/preflight (`codingPlan`), or generic quota JSON payloads.
  */
 export declare function parseRemoteQuotaPayload(subscriptionId: string, walletPayload: unknown, preflightPayload: unknown, now: number): QuotaSnapshot;
 export declare class QuotaManager {
@@ -40,10 +52,6 @@ export declare class QuotaManager {
     getSnapshot(subscriptionId: string): QuotaSnapshot;
     getAllSnapshots(subscriptions: readonly SubscriptionConfigEntry[]): QuotaSnapshot[];
     setSnapshot(snapshot: QuotaSnapshot): void;
-    /**
-     * Update runtime rate-limit/remaining ratio from inference response headers
-     * when remote account quota is not configured.
-     */
     observeResponseHeaders(subscriptionId: string, headers: Headers): void;
     refreshAll(options: PluginOptions, signal?: AbortSignal): Promise<QuotaSnapshot[]>;
     refreshOne(sub: SubscriptionConfigEntry, options: PluginOptions, signal?: AbortSignal): Promise<QuotaSnapshot>;

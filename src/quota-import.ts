@@ -1,8 +1,10 @@
 import { normalizeBaseUrl } from './config.ts'
+import { formatSessionCookieHeader } from './quota.ts'
 
 export interface DiscoveredWorkspace {
   readonly id: string
   readonly name?: string
+  readonly isDefault?: boolean
 }
 
 export interface ParsedQuotaImport {
@@ -240,6 +242,15 @@ function collectWorkspacesFromPayload(payload: unknown, out: Map<string, Discove
   }
   const obj = payload as Record<string, unknown>
 
+  if (typeof obj.workspaceId === 'string' && obj.workspaceId.trim() !== '' && (
+    'workspaceName' in obj || 'isDefault' in obj || 'role' in obj || 'lifecycleState' in obj
+  )) {
+    const id = obj.workspaceId.trim()
+    const name = typeof obj.workspaceName === 'string' ? obj.workspaceName.trim() : undefined
+    const isDefault = obj.isDefault === true
+    if (!out.has(id)) out.set(id, { id, ...(name ? { name } : {}), ...(isDefault ? { isDefault } : {}) })
+  }
+
   if (typeof obj.id === 'string' && obj.id.trim() !== '' && (
     'slug' in obj || 'role' in obj || 'plan' in obj || 'tier' in obj || 'workspaceName' in obj || 'name' in obj
   )) {
@@ -249,7 +260,8 @@ function collectWorkspacesFromPayload(payload: unknown, out: Map<string, Discove
       : typeof obj.workspaceName === 'string'
         ? obj.workspaceName.trim()
         : undefined
-    if (!out.has(id)) out.set(id, { id, ...(name ? { name } : {}) })
+    const isDefault = obj.isDefault === true
+    if (!out.has(id)) out.set(id, { id, ...(name ? { name } : {}), ...(isDefault ? { isDefault } : {}) })
   }
 
   for (const key of ['workspaceId', 'defaultWorkspaceId', 'activeWorkspaceId']) {
@@ -278,10 +290,7 @@ export async function discoverWorkspaces(
   const base = normalizeBaseUrl(apiBase || 'https://amr-api.open-design.ai')
   const headers: Record<string, string> = {
     accept: 'application/json',
-    cookie: sessionToken.includes('=')
-      ? sessionToken
-      : `__Secure-better-auth.session_token=${sessionToken}`,
-    authorization: `Bearer ${sessionToken}`,
+    cookie: formatSessionCookieHeader(sessionToken),
   }
 
   const candidatePaths = [
@@ -303,5 +312,5 @@ export async function discoverWorkspaces(
     }
   }
 
-  return [...found.values()]
+  return [...found.values()].sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)))
 }
