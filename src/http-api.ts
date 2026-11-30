@@ -3,6 +3,7 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import { normalizeBaseUrl, resolveSubscriptionBaseUrl, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
 import { QuotaManager, type QuotaSnapshot } from './quota.ts'
+import { discoverWorkspaces, parseQuotaImportInput } from './quota-import.ts'
 import type { SubscriptionRouter } from './router.ts'
 import type { OpenDesignLlmAdapter } from './adapter.ts'
 
@@ -303,6 +304,72 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
           modelCount,
           ...(upstreamError ? { error: upstreamError } : {}),
           quota: quotaSnap,
+        })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.quota-import',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        const body = await readJsonBody(request)
+        const raw = typeof body.raw === 'string' ? body.raw : ''
+        const parsed = parseQuotaImportInput(raw)
+        if (!parsed.sessionToken) {
+          return jsonResponse(400, {
+            ok: false,
+            error: 'No session token or cookie found. In open-design.ai DevTools Network tab, right-click any API request -> Copy as cURL, then click import.',
+          })
+        }
+
+        const options = deps.getOptions()
+        const subId = optionalNonEmptyString(body.subscriptionId) ?? 'sub'
+        const savedSub = options.subscriptions.find(s => s.id === subId)
+        const tokenRef = optionalNonEmptyString(body.sessionTokenRef)
+          ?? savedSub?.sessionTokenRef
+          ?? `OPENDESIGN_${subId.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}_SESSION`
+
+        await deps.setSecret(tokenRef, parsed.sessionToken)
+
+        const apiBase = normalizeBaseUrl(
+          optionalNonEmptyString(body.quotaApiBaseUrl)
+          ?? parsed.quotaApiBaseUrl
+          ?? options.quotaApiBaseUrl,
+        )
+
+        const workspaces = await discoverWorkspaces(apiBase, parsed.sessionToken)
+        const resolvedWorkspaceId = parsed.workspaceId
+          ?? optionalNonEmptyString(body.workspaceId)
+          ?? savedSub?.workspaceId
+          ?? workspaces[0]?.id
+
+        let quota: QuotaSnapshot | undefined
+        if (resolvedWorkspaceId || parsed.quotaUrl) {
+          const probeSub: SubscriptionConfigEntry = {
+            id: subId,
+            name: savedSub?.name ?? subId,
+            enabled: true,
+            apiKeyRef: savedSub?.apiKeyRef ?? tokenRef,
+            weight: savedSub?.weight ?? 100,
+            ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+            sessionTokenRef: tokenRef,
+            ...(parsed.quotaUrl ? { quotaUrl: parsed.quotaUrl } : {}),
+          }
+          quota = await deps.quotaManager.refreshOne(probeSub, {
+            ...options,
+            quotaApiBaseUrl: apiBase,
+          })
+        }
+
+        return jsonResponse(200, {
+          ok: true,
+          sourceFormat: parsed.sourceFormat,
+          sessionTokenRef: tokenRef,
+          ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+          ...(parsed.quotaUrl ? { quotaUrl: parsed.quotaUrl } : {}),
+          workspaces,
+          ...(quota ? { quota } : {}),
         })
       }),
     }),

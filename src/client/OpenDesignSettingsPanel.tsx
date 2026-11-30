@@ -181,6 +181,10 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
   const [secretInputs, setSecretInputs] = useState<Record<string, { apiKey?: string; sessionToken?: string }>>({})
   const [testingId, setTestingId] = useState<string | null>(null)
   const [expandedQuota, setExpandedQuota] = useState<Record<string, boolean>>({})
+  const [quickImportOpen, setQuickImportOpen] = useState<Record<string, boolean>>({})
+  const [quickImportText, setQuickImportText] = useState<Record<string, string>>({})
+  const [importingId, setImportingId] = useState<string | null>(null)
+  const [discoveredWs, setDiscoveredWs] = useState<Record<string, Array<{ id: string; name?: string }>>>({})
 
   useEffect(() => {
     if (!form) return
@@ -415,6 +419,75 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
     if (res.ok && res.data) setStatus(res.data)
   }
 
+  const submitQuickImport = async (sub: SubscriptionConfigDraft, index: number, raw: string) => {
+    if (!raw.trim()) {
+      setNotice({ kind: 'err', text: `${t('quickImportFailed')}: ${t('quickImportClipboardDenied')}` })
+      return
+    }
+    setImportingId(sub.id)
+    setNotice(null)
+    try {
+      const res = await fetchJson<{
+        ok?: boolean
+        error?: string
+        sessionTokenRef?: string
+        workspaceId?: string
+        quotaUrl?: string
+        workspaces?: Array<{ id: string; name?: string }>
+        quota?: QuotaStatusView
+      }>('api/opendesign.quota-import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          subscriptionId: sub.id,
+          sessionTokenRef: sub.sessionTokenRef,
+          quotaApiBaseUrl: draft.quotaApiBaseUrl,
+          raw,
+        }),
+      })
+      if (!res.ok || !res.data?.ok) {
+        const msg = res.data?.error ?? (res.text ? `HTTP ${res.status}: ${res.text}` : `HTTP ${res.status}`)
+        setNotice({ kind: 'err', text: `${t('quickImportFailed')}: ${msg}` })
+        return
+      }
+      updateSub(index, {
+        ...(res.data.sessionTokenRef ? { sessionTokenRef: res.data.sessionTokenRef } : {}),
+        ...(res.data.workspaceId ? { workspaceId: res.data.workspaceId } : {}),
+        ...(res.data.quotaUrl ? { quotaUrl: res.data.quotaUrl } : {}),
+      })
+      if (res.data.workspaces && res.data.workspaces.length > 0) {
+        setDiscoveredWs(prev => ({ ...prev, [sub.id]: res.data!.workspaces! }))
+      }
+      setQuickImportText(prev => ({ ...prev, [sub.id]: '' }))
+      setExpandedQuota(prev => ({ ...prev, [sub.id]: true }))
+      const wsInfo = res.data.workspaceId ? ` (Workspace: ${res.data.workspaceId})` : ''
+      const quotaInfo = res.data.quota?.status === 'ok'
+        ? ` · ${formatRatioPercent(res.data.quota.remainingRatio)}`
+        : ''
+      setNotice({ kind: 'ok', text: `${t('quickImportSuccess')}${wsInfo}${quotaInfo}` })
+      await loadStatus()
+    } catch (error) {
+      setNotice({ kind: 'err', text: `${t('quickImportFailed')}: ${error instanceof Error ? error.message : String(error)}` })
+    } finally {
+      setImportingId(null)
+    }
+  }
+
+  const handleClipboardImport = async (sub: SubscriptionConfigDraft, index: number) => {
+    setQuickImportOpen(prev => ({ ...prev, [sub.id]: true }))
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text.trim()) {
+        setNotice({ kind: 'err', text: t('quickImportClipboardDenied') })
+        return
+      }
+      setQuickImportText(prev => ({ ...prev, [sub.id]: text }))
+      await submitQuickImport(sub, index, text)
+    } catch {
+      setNotice({ kind: 'err', text: t('quickImportClipboardDenied') })
+    }
+  }
+
   const totalEffectiveWeight = (status?.subscriptions ?? []).reduce((sum, s) => sum + s.effectiveWeight, 0)
   const hasUnsavedSecrets = Object.values(secretInputs).some(v => Boolean(v.apiKey?.trim() || v.sessionToken?.trim()))
 
@@ -560,6 +633,13 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
                   <button
                     type="button"
                     style={btnStyle}
+                    onClick={() => setQuickImportOpen(prev => ({ ...prev, [sub.id]: !prev[sub.id] }))}
+                  >
+                    {t('quickImportBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    style={btnStyle}
                     onClick={() => handleTest(sub)}
                     disabled={testingId === sub.id}
                   >
@@ -663,6 +743,55 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
                   />
                 </label>
               </div>
+
+              {quickImportOpen[sub.id] && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '8px', border: '1px dashed var(--dsw-color-accent, #2563eb)', background: 'rgba(37, 99, 235, 0.06)' }}>
+                  <div style={{ fontSize: '12px', opacity: 0.9 }}>{t('quickImportGuide')}</div>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      style={primaryBtnStyle}
+                      disabled={importingId === sub.id}
+                      onClick={() => handleClipboardImport(sub, index)}
+                    >
+                      {importingId === sub.id ? t('quickImporting') : t('quickImportClipboard')}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={3}
+                    style={{ ...inputStyle, fontFamily: 'monospace', fontSize: '11px', resize: 'vertical' }}
+                    placeholder={t('quickImportPlaceholder')}
+                    value={quickImportText[sub.id] ?? ''}
+                    onChange={e => setQuickImportText(prev => ({ ...prev, [sub.id]: e.target.value }))}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    {(discoveredWs[sub.id]?.length ?? 0) > 1 ? (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                        <span>{t('discoveredWorkspaces')}:</span>
+                        <select
+                          style={{ ...inputStyle, width: 'auto' }}
+                          value={sub.workspaceId ?? ''}
+                          onChange={e => updateSub(index, { workspaceId: e.target.value })}
+                        >
+                          {discoveredWs[sub.id]!.map(ws => (
+                            <option key={ws.id} value={ws.id}>
+                              {ws.name ? `${ws.name} (${ws.id})` : ws.id}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : <span />}
+                    <button
+                      type="button"
+                      style={btnStyle}
+                      disabled={importingId === sub.id || !(quickImportText[sub.id] ?? '').trim()}
+                      onClick={() => submitQuickImport(sub, index, quickImportText[sub.id] ?? '')}
+                    >
+                      {importingId === sub.id ? t('quickImporting') : t('quickImportApply')}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div>
                 <button

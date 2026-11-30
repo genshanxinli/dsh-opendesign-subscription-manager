@@ -29,6 +29,16 @@ export declare const zh: {
     readonly apiKeyConfigured: "已配置 Key";
     readonly apiKeyMissing: "未配置 Key";
     readonly advancedQuota: "远端额度配置（可选）";
+    readonly quickImportBtn: "一键导入额度";
+    readonly quickImportGuide: "在已登录的 open-design.ai 页面按 F12 -> Network，右键任意请求点击「Copy as cURL」（或复制 Cookie），回来点击下方按钮即可自动提取凭证并识别 Workspace ID：";
+    readonly quickImportClipboard: "从剪贴板一键导入";
+    readonly quickImportPlaceholder: "也可直接在此粘贴 Copy as cURL、Cookie 字符串或 Session Token…";
+    readonly quickImportApply: "识别并绑定";
+    readonly quickImporting: "正在识别与绑定…";
+    readonly quickImportSuccess: "远端额度已自动绑定！请点击右下角「保存配置」持久化。";
+    readonly quickImportClipboardDenied: "未能读取剪贴板，请在下方输入框按 Ctrl+V 粘贴后点击「识别并绑定」。";
+    readonly quickImportFailed: "导入失败";
+    readonly discoveredWorkspaces: "选择发现的 Workspace";
     readonly workspaceId: "Workspace ID（可选）";
     readonly sessionToken: "Session Token / 控制凭证（可选）";
     readonly sessionTokenPlaceholder: "输入 __Secure-better-auth.session_token 或控制密钥（留空保持不变）";

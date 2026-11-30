@@ -15,7 +15,7 @@ DeepSeek Harness (`dsh`) 多订阅管理插件：将多个 OpenDesign 订阅（A
    - 新会话或过期会话按有效权重进行加权路由；当某订阅额度归零或进入冷却期时权重降为 `0` 自动跳过。
 4. **双凭证额度查询与优雅降级**
    - **推理 API Key**（必填）：通过 `dsh` 安全凭证库（`~/.dsh/.credentials.yaml`）保存，仅在配置中保留引用名（`apiKeyRef`），绝不落盘明文秘钥。
-   - **远端额度查询**（可选）：支持配置 OpenDesign `workspaceId` + `sessionToken`（调用 `/api/v1/workspaces/{id}/wallet/balance` 与 `/billing/preflight`）或自定义 `quotaUrl`，实时拉取剩余余额及滚动窗口占比。未配置远端额度凭证的订阅自动降级为「基础权重 + 响应限流头感知 + 429 自动冷却」。
+   - **一键导入远端额度**（可选）：在已登录的 `open-design.ai` 网页按 `F12 -> Network` 右键任意请求点击 **Copy as cURL**，回到插件点击 **「一键导入额度」 -> 「从剪贴板一键导入」**，自动提取 Session Token 并发现 `workspaceId`，拉取 `/api/v1/workspaces/{id}/wallet/balance` 与 `/billing/preflight` 额度及窗口占比。未配置远端额度凭证的订阅自动降级为「基础权重 + 响应限流头感知 + 429 自动冷却」。
 5. **多协议支持**
    - 支持 `openai-completions`（`/chat/completions`）、`anthropic-messages`（`/messages`，含 Prompt Caching 断点标记）与 `openai-responses`（`/responses`），可在全局、订阅或单模型级别灵活指定。
 6. **原生 Web 设置页**
