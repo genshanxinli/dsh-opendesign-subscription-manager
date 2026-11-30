@@ -86,6 +86,19 @@ function optionalNonEmptyString(value: unknown): string | undefined {
 
 export async function buildStatusPayload(deps: HttpApiDeps): Promise<OpenDesignStatusPayload> {
   const options = deps.getOptions()
+  const hasCredsService = Boolean(deps.ctx.get('credentials'))
+  if (hasCredsService) {
+    const staleMissing = options.subscriptions.filter((sub) => {
+      if (!sub.enabled) return false
+      const wantsQuota = Boolean(sub.quotaUrl?.trim() || (sub.workspaceId?.trim() && sub.sessionTokenRef?.trim()))
+      if (!wantsQuota) return false
+      const snap = deps.quotaManager.getSnapshot(sub.id)
+      return snap.lastUpdatedAt === undefined || (snap.status === 'auth_error' && snap.error?.startsWith('Missing '))
+    })
+    if (staleMissing.length > 0) {
+      await Promise.all(staleMissing.map(sub => deps.quotaManager.refreshOne(sub, options).catch(() => undefined)))
+    }
+  }
   const candidates = deps.router.evaluateCandidates(options)
   const models = await deps.adapter.listModels('opendesign').catch(() => [])
 

@@ -121,7 +121,7 @@ export function apply(ctx: Context, config: Config): void {
     )
   })
 
-  // Periodic background quota polling + initial refresh
+  // Periodic background quota polling + refresh once credentials service is mounted
   let pollTimer: NodeJS.Timeout | undefined
   const runQuotaRefresh = async (): Promise<void> => {
     try {
@@ -135,13 +135,23 @@ export function apply(ctx: Context, config: Config): void {
     if (pollTimer) clearInterval(pollTimer)
     const intervalMs = Math.max(10_000, getOptions().quotaPollIntervalMs)
     pollTimer = setInterval(() => {
-      void runQuotaRefresh()
+      if (ctx.get('credentials')) void runQuotaRefresh()
     }, intervalMs)
     pollTimer.unref?.()
   }
 
-  ctx.effect(() => {
+  ctx.inject(['credentials'], (credCtx) => {
     void runQuotaRefresh()
+    credCtx.on('credentials/reference-updated', (ref) => {
+      const subs = getOptions().subscriptions
+      if (subs.some(s => s.apiKeyRef === ref || s.sessionTokenRef === ref)) {
+        adapter.invalidateModelCache()
+        void runQuotaRefresh()
+      }
+    })
+  })
+
+  ctx.effect(() => {
     schedulePolling()
     return () => {
       if (pollTimer) clearInterval(pollTimer)
