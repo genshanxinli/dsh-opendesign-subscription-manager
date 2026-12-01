@@ -224,6 +224,9 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
           deps.router.clearCooldown(sub.id)
           await deps.quotaManager.refreshOne(sub, options)
         } else {
+          for (const sub of options.subscriptions) {
+            deps.router.clearCooldown(sub.id)
+          }
           await deps.quotaManager.refreshAll(options)
         }
         deps.adapter.invalidateModelCache()

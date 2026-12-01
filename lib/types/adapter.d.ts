@@ -17,6 +17,8 @@ export interface OpenDesignAdapterDeps {
     onModelsUpdated?: () => void;
     catalogCacheTtlMs?: number;
     discoveryTimeoutMs?: number;
+    maxTransientRetries?: number;
+    sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
     now?: () => number;
 }
 export declare class OpenDesignLlmAdapter extends LlmAdapter {

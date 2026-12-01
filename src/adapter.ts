@@ -27,7 +27,14 @@ import {
 import { streamOpenAiCompletions } from './protocols/openai-completions.ts'
 import { streamOpenAiResponses } from './protocols/openai-responses.ts'
 import { streamAnthropicMessages } from './protocols/anthropic-messages.ts'
-import { extractHeaderMeta, isRetryableFailoverError, parseRetryAfterMs, type UpstreamCostMeta } from './protocols/sse.ts'
+import {
+  abortableSleep,
+  extractHeaderMeta,
+  extractTransientRetryDelayMs,
+  isRetryableFailoverError,
+  parseRetryAfterMs,
+  type UpstreamCostMeta,
+} from './protocols/sse.ts'
 import { calculateCost, resolveSessionGroup, snapshotQuotaAtCall, type UsageRecord, type UsageStatus, type UsageStore, type UsageTokenMetrics } from './usage-store.ts'
 
 export interface OpenDesignAdapterDeps {
@@ -43,11 +50,14 @@ export interface OpenDesignAdapterDeps {
   onModelsUpdated?: () => void
   catalogCacheTtlMs?: number
   discoveryTimeoutMs?: number
+  maxTransientRetries?: number
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>
   now?: () => number
 }
 
 const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60_000
 const FAILURE_RETRY_COOLDOWN_MS = 10_000
+const DEFAULT_MAX_TRANSIENT_RETRIES = 2
 
 function computeCatalogSignature(models: readonly LlmModelInfo[]): string {
   return JSON.stringify(models.map(m => ({
@@ -327,19 +337,40 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       onWarn: msg => this.deps.onLog?.('warn', msg),
     })
 
+    const maxTransientRetries = Math.max(0, this.deps.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES)
+    const sleep = this.deps.sleepImpl ?? abortableSleep
     const excluded = new Set<string>()
     let lastError: unknown
+    let totalAttempt = 0
+    let transientRetriesUsed = 0
 
-    for (let attempt = 0; attempt < enabledCount; attempt += 1) {
+    while (true) {
       if (options.signal?.aborted) {
         throw new LlmError('Request aborted', 'ABORTED')
       }
 
       const selection = this.deps.router.selectSubscription(options, pluginOptions, excluded)
-      if (!selection) break
+      if (!selection) {
+        const retryDelayMs = transientRetriesUsed < maxTransientRetries
+          ? extractTransientRetryDelayMs(lastError)
+          : undefined
+        if (retryDelayMs !== undefined && !options.signal?.aborted) {
+          transientRetriesUsed += 1
+          this.deps.onLog?.(
+            'warn',
+            `Transient upstream/proxy error across all subscriptions; retrying in ${retryDelayMs}ms (retry ${transientRetriesUsed}/${maxTransientRetries})`,
+          )
+          await sleep(retryDelayMs, options.signal)
+          excluded.clear()
+          continue
+        }
+        break
+      }
 
       const { subscription, sessionKey, prefixHash, reason } = selection
       excluded.add(subscription.id)
+      totalAttempt += 1
+      const currentAttempt = totalAttempt
       this.deps.router.recordAttempt(subscription.id)
 
       const startedAt = Date.now()
@@ -398,8 +429,8 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
           ...(options.reasoningEffort ? { reasoningEffort: String(options.reasoningEffort) } : {}),
           protocol,
           routingReason: reason,
-          attempt: attempt + 1,
-          isFailover: attempt > 0,
+          attempt: currentAttempt,
+          isFailover: currentAttempt > 1,
           status,
           ...(httpStatus !== undefined ? { httpStatus } : {}),
           ...(errorMsg ? { error: errorMsg.slice(0, 500) } : {}),
@@ -496,16 +527,23 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         const isAbort = options.signal?.aborted
           || (error instanceof LlmError && error.failure.code === 'ABORTED')
           || (error instanceof DOMException && error.name === 'AbortError')
-        this.deps.router.recordFailure(subscription.id, message, pluginOptions, retryAfterMs, status)
+        const transientDelayMs = !emittedOutput ? extractTransientRetryDelayMs(error) : undefined
+        const effectiveRetryAfterMs = retryAfterMs ?? transientDelayMs
+        this.deps.router.recordFailure(subscription.id, message, pluginOptions, effectiveRetryAfterMs, status)
         emitUsageRecord(isAbort ? 'aborted' : 'error', status, message)
 
         // Only failover seamlessly before any content/block chunk has been yielded downstream.
-        if (!emittedOutput && isRetryableFailoverError(error) && attempt + 1 < enabledCount) {
-          this.deps.onLog?.(
-            'warn',
-            `Failover from subscription=${subscription.id} after error (${message}); trying next weighted subscription`,
-          )
-          continue
+        if (!emittedOutput && isRetryableFailoverError(error)) {
+          if (excluded.size < enabledCount) {
+            this.deps.onLog?.(
+              'warn',
+              `Failover from subscription=${subscription.id} after error (${message}); trying next weighted subscription`,
+            )
+            continue
+          }
+          if (transientDelayMs !== undefined && transientRetriesUsed < maxTransientRetries && !options.signal?.aborted) {
+            continue
+          }
         }
         throw error
       } finally {

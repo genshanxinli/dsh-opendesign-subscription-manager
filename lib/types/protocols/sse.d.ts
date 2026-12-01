@@ -23,3 +23,9 @@ export interface UpstreamCostMeta {
 export declare function extractUsageCost(usageObj: unknown, requestId?: string): UpstreamCostMeta | undefined;
 export declare function extractHeaderMeta(headers: Headers): UpstreamCostMeta | undefined;
 export declare function isRetryableFailoverError(error: unknown): boolean;
+/**
+ * Extract a short retry delay (in ms) for transient proxy circuit-open / upstream-reset
+ * or idle socket reset errors, so callers can recover automatically without failing the turn.
+ */
+export declare function extractTransientRetryDelayMs(error: unknown): number | undefined;
+export declare function abortableSleep(ms: number, signal?: AbortSignal): Promise<void>;

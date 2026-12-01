@@ -690,4 +690,120 @@ describe('Protocols, Failover & Unified Catalog', () => {
     assert.equal(msgs[0]!.content[0]!.type, 'text')
     assert.equal(msgs[0]!.content[0]!.text, '[image unavailable: sha256:missing]')
   })
+
+  it('retries transient acp-proxy 503 circuit-open / upstream-reset on single subscription after probe delay', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: DEFAULT_OPENDESIGN_MODELS,
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    let fakeNow = 100_000
+    const qm = new QuotaManager({ resolveSecret: async () => undefined, now: () => fakeNow })
+    const router = new SubscriptionRouter({ quotaManager: qm, now: () => fakeNow })
+    const sleepCalls: number[] = []
+    let fetchCount = 0
+
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      now: () => fakeNow,
+      sleepImpl: async (ms) => {
+        sleepCalls.push(ms)
+        fakeNow += ms
+      },
+      fetchImpl: async () => {
+        fetchCount += 1
+        if (fetchCount === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: 'acp-proxy failure: upstream-reset <private-host> (circuit open, next probe +1s)',
+              },
+            }),
+            { status: 503 },
+          )
+        }
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"Recovered"}}]}',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}',
+          'data: [DONE]',
+        ])
+      },
+    })
+
+    const chunks = await collectChunks(adapter.stream(baseRequest('deepseek-v4.1-flash')))
+    assert.equal(fetchCount, 2)
+    assert.deepEqual(sleepCalls, [1200])
+    assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Recovered')
+    assert.equal(router.getStats('s1').cooldownUntil, 0)
+    assert.equal(router.getStats('s1').consecutiveFailures, 0)
+  })
+
+  it('retries across all subscriptions when all hit transient 503 circuit-open, and stops after maxTransientRetries', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: DEFAULT_OPENDESIGN_MODELS,
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+        { id: 's2', name: 'Sub 2', enabled: true, apiKeyRef: 'K2', weight: 100 },
+      ],
+    }
+
+    let fakeNow = 200_000
+    const qm = new QuotaManager({ resolveSecret: async () => undefined, now: () => fakeNow })
+    const router = new SubscriptionRouter({ quotaManager: qm, now: () => fakeNow, random: () => 0.01 })
+    const sleepCalls: number[] = []
+    let fetchCount = 0
+
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async ref => (ref === 'K1' ? 'sk-1' : 'sk-2'),
+      quotaManager: qm,
+      router,
+      maxTransientRetries: 1,
+      now: () => fakeNow,
+      sleepImpl: async (ms) => {
+        sleepCalls.push(ms)
+        fakeNow += ms
+      },
+      fetchImpl: async () => {
+        fetchCount += 1
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'acp-proxy failure: upstream-reset <private-host> (circuit open, next probe +1s)',
+            },
+          }),
+          { status: 503 },
+        )
+      },
+    })
+
+    await assert.rejects(
+      async () => collectChunks(adapter.stream(baseRequest('deepseek-v4.1-flash'))),
+      /503: acp-proxy failure: upstream-reset/,
+    )
+    // Round 1 (s1 + s2) -> sleep 1200ms -> Round 2 (s1 + s2) -> throw
+    assert.equal(fetchCount, 4)
+    assert.deepEqual(sleepCalls, [1200])
+  })
 })

@@ -242,3 +242,69 @@ export function isRetryableFailoverError(error: unknown): boolean {
   if (error instanceof DOMException && error.name === 'AbortError') return false
   return true
 }
+
+const MAX_TRANSIENT_RETRY_DELAY_MS = 10_000
+const DEFAULT_PROXY_RESET_RETRY_DELAY_MS = 1200
+const DEFAULT_NETWORK_RESET_RETRY_DELAY_MS = 1000
+
+const PROBE_DELAY_RE = /next\s+probe\s*\+\s*(\d+(?:\.\d+)?)\s*(ms|s)\b/i
+const PROXY_TRANSIENT_RE = /\b(?:acp-proxy|upstream-reset|upstream\s+reset|circuit\s+open|bad\s+gateway|gateway\s+timeout)\b/i
+const NETWORK_RESET_RE = /\b(?:fetch\s+failed|econnreset|etimedout|epipe|socket\s+hang\s+up|other\s+side\s+closed|connection\s+reset)\b/i
+
+/**
+ * Extract a short retry delay (in ms) for transient proxy circuit-open / upstream-reset
+ * or idle socket reset errors, so callers can recover automatically without failing the turn.
+ */
+export function extractTransientRetryDelayMs(error: unknown): number | undefined {
+  if (error instanceof DOMException && error.name === 'AbortError') return undefined
+  if (error instanceof LlmError) {
+    if (error.failure.code === 'ABORTED') return undefined
+    const msg = error.message || ''
+    const probeMatch = PROBE_DELAY_RE.exec(msg)
+    if (probeMatch) {
+      const rawValue = Number(probeMatch[1])
+      if (Number.isFinite(rawValue) && rawValue >= 0) {
+        const unit = probeMatch[2]?.toLowerCase()
+        const baseMs = unit === 'ms' ? rawValue : rawValue * 1000
+        return Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, Math.max(300, Math.round(baseMs) + 200))
+      }
+    }
+    const status = error.failure.status
+    if (status === 502 || status === 503 || status === 504) {
+      const retryAfter = error.failure.providerRetryAfterMs
+      if (retryAfter !== undefined && retryAfter > 0 && retryAfter <= MAX_TRANSIENT_RETRY_DELAY_MS) {
+        return Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, Math.max(300, retryAfter + 100))
+      }
+      if (status === 503 || PROXY_TRANSIENT_RE.test(msg)) {
+        return DEFAULT_PROXY_RESET_RETRY_DELAY_MS
+      }
+    }
+    return undefined
+  }
+  if (error instanceof Error) {
+    const causeMsg = error.cause instanceof Error ? error.cause.message : ''
+    const combined = `${error.message} ${causeMsg}`
+    if (NETWORK_RESET_RE.test(combined)) {
+      return DEFAULT_NETWORK_RESET_RETRY_DELAY_MS
+    }
+  }
+  return undefined
+}
+
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new LlmError('Request aborted', 'ABORTED'))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new LlmError('Request aborted', 'ABORTED'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, Math.max(0, ms))
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
