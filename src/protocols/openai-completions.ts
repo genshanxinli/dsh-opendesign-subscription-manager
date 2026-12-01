@@ -8,24 +8,45 @@ import {
   type TokenUsage,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { parseSseStream, throwHttpLlmError } from './sse.ts'
+import { fallbackImagePlaceholder, type ResolvedImageContext } from './images.ts'
+import { extractUsageCost, parseSseStream, throwHttpLlmError, type UpstreamCostMeta } from './sse.ts'
+
+export type { UpstreamCostMeta } from './sse.ts'
 
 export interface ProtocolCallContext {
   readonly baseUrl: string
   readonly apiKey: string
   readonly model: string
   readonly options: GenerateOptions
+  readonly resolvedImages?: ResolvedImageContext
   readonly onHeaders?: (headers: Headers) => void
+  readonly onCost?: (meta: UpstreamCostMeta) => void
   readonly fetchImpl?: typeof fetch
 }
 
-function projectMessages(options: GenerateOptions): Array<Record<string, unknown>> {
+function projectMessages(
+  options: GenerateOptions,
+  resolvedImages?: ResolvedImageContext,
+): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = []
+  let pendingToolImageParts: Array<Record<string, unknown>> = []
+
+  const flushToolImages = (): void => {
+    if (pendingToolImageParts.length > 0) {
+      out.push({ role: 'user', content: pendingToolImageParts })
+      pendingToolImageParts = []
+    }
+  }
+
   if (options.system?.trim()) {
     out.push({ role: 'system', content: options.system })
   }
 
   for (const msg of options.messages as readonly RequestMessage[]) {
+    if (msg.role !== 'tool') {
+      flushToolImages()
+    }
+
     if (msg.role === 'system') {
       const text = msg.content
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
@@ -56,7 +77,20 @@ function projectMessages(options: GenerateOptions): Array<Record<string, unknown
         for (const block of msg.content) {
           if (block.type === 'text') parts.push({ type: 'text', text: block.text })
           else if (block.type === 'file') parts.push({ type: 'text', text: `[file: ${block.attachment.name}]` })
-          else if (block.type === 'image') parts.push({ type: 'text', text: `[image: ${block.attachment.attachmentId}]` })
+          else if (block.type === 'image') {
+            const img = block.offloaded !== true
+              ? resolvedImages?.images.get(String(block.attachment.attachmentId))
+              : undefined
+            if (img) {
+              parts.push({ type: 'text', text: img.handleText })
+              parts.push({
+                type: 'image_url',
+                image_url: { url: `data:${img.mediaType};base64,${img.base64}` },
+              })
+            } else {
+              parts.push({ type: 'text', text: fallbackImagePlaceholder(block, resolvedImages) })
+            }
+          }
         }
         out.push({ role: 'user', content: parts })
       }
@@ -86,17 +120,36 @@ function projectMessages(options: GenerateOptions): Array<Record<string, unknown
     }
 
     if (msg.role === 'tool') {
-      const text = msg.content
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
+      const textParts: string[] = []
+      for (const block of msg.content) {
+        if (block.type === 'text') {
+          textParts.push(block.text)
+        } else if (block.type === 'file') {
+          textParts.push(`[file: ${block.attachment.name}]`)
+        } else if (block.type === 'image') {
+          const img = block.offloaded !== true
+            ? resolvedImages?.images.get(String(block.attachment.attachmentId))
+            : undefined
+          if (img) {
+            textParts.push(img.handleText)
+            pendingToolImageParts.push({ type: 'text', text: img.handleText })
+            pendingToolImageParts.push({
+              type: 'image_url',
+              image_url: { url: `data:${img.mediaType};base64,${img.base64}` },
+            })
+          } else {
+            textParts.push(fallbackImagePlaceholder(block, resolvedImages))
+          }
+        }
+      }
       out.push({
         role: 'tool',
         tool_call_id: msg.toolCallId,
-        content: text,
+        content: textParts.join('\n'),
       })
     }
   }
+  flushToolImages()
   return out
 }
 
@@ -106,7 +159,7 @@ export async function* streamOpenAiCompletions(ctx: ProtocolCallContext): AsyncI
 
   const body: Record<string, unknown> = {
     model: ctx.model,
-    messages: projectMessages(ctx.options),
+    messages: projectMessages(ctx.options, ctx.resolvedImages),
     stream: true,
     stream_options: { include_usage: true },
   }
@@ -173,6 +226,7 @@ export async function* streamOpenAiCompletions(ctx: ProtocolCallContext): AsyncI
   for await (const ev of parseSseStream(res.body, ctx.options.signal)) {
     if (ev.data === '[DONE]') break
     let parsed: {
+      id?: string
       choices?: Array<{
         delta?: {
           content?: string | null
@@ -213,6 +267,10 @@ export async function* streamOpenAiCompletions(ctx: ProtocolCallContext): AsyncI
         ...(cached > 0 ? { cacheReadTokens: cached } : {}),
         ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
       }
+      const costMeta = extractUsageCost(parsed.usage, typeof parsed.id === 'string' ? parsed.id : undefined)
+      if (costMeta) ctx.onCost?.(costMeta)
+    } else if (typeof parsed.id === 'string' && parsed.id) {
+      ctx.onCost?.({ requestId: parsed.id })
     }
 
     const choice = parsed.choices?.[0]

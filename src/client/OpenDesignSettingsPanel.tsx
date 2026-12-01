@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type CSSProperties } from 'react'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { OpenDesignLocaleKey } from './locales.ts'
+import { OpenDesignUsageTab } from './OpenDesignUsageTab.tsx'
 
 export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses'
 
@@ -27,6 +28,10 @@ export interface PluginConfigDraft {
   cooldownBaseMs: number
   cooldownMaxMs: number
   quotaPollIntervalMs: number
+  usageTrackingEnabled: boolean
+  usageLogDir: string
+  usageRetentionDays: number
+  usageMaxRecords: number
   subscriptions: SubscriptionConfigDraft[]
 }
 
@@ -104,6 +109,10 @@ const DEFAULT_CONFIG: PluginConfigDraft = {
   cooldownBaseMs: 60_000,
   cooldownMaxMs: 900_000,
   quotaPollIntervalMs: 120_000,
+  usageTrackingEnabled: true,
+  usageLogDir: '',
+  usageRetentionDays: 30,
+  usageMaxRecords: 10_000,
   subscriptions: [],
 }
 
@@ -215,6 +224,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
   const [quickImportText, setQuickImportText] = useState<Record<string, string>>({})
   const [importingId, setImportingId] = useState<string | null>(null)
   const [discoveredWs, setDiscoveredWs] = useState<Record<string, Array<{ id: string; name?: string }>>>({})
+  const [activeTab, setActiveTab] = useState<'subscriptions' | 'usage'>('subscriptions')
 
   useEffect(() => {
     if (!form) return
@@ -349,6 +359,10 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           { op: 'set', path: ['quotaApiBaseUrl'], value: draft.quotaApiBaseUrl.trim() || DEFAULT_CONFIG.quotaApiBaseUrl },
           { op: 'set', path: ['cacheTtlMs'], value: Math.max(5000, draft.cacheTtlMs) },
           { op: 'set', path: ['quotaPollIntervalMs'], value: Math.max(10_000, draft.quotaPollIntervalMs) },
+          { op: 'set', path: ['usageTrackingEnabled'], value: draft.usageTrackingEnabled },
+          { op: 'set', path: ['usageLogDir'], value: draft.usageLogDir.trim() },
+          { op: 'set', path: ['usageRetentionDays'], value: Math.max(0, draft.usageRetentionDays) },
+          { op: 'set', path: ['usageMaxRecords'], value: Math.max(100, draft.usageMaxRecords) },
           { op: 'set', path: ['subscriptions'], value: cleanedSubs },
         ],
         snapshot?.revision,
@@ -532,15 +546,43 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           <h3 style={{ margin: 0, fontSize: '15px' }}>{t('title')}</h3>
           <p style={{ margin: '4px 0 0', opacity: 0.75, fontSize: '12px' }}>{t('summary')}</p>
         </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <button type="button" style={btnStyle} onClick={handleRefreshAll} disabled={refreshing}>
-            {refreshing ? t('refreshing') : t('refreshAll')}
-          </button>
-          <button type="button" style={primaryBtnStyle} onClick={addSubscription}>
-            + {t('addSubscription')}
-          </button>
-        </div>
+        {activeTab === 'subscriptions' && (
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button type="button" style={btnStyle} onClick={handleRefreshAll} disabled={refreshing}>
+              {refreshing ? t('refreshing') : t('refreshAll')}
+            </button>
+            <button type="button" style={primaryBtnStyle} onClick={addSubscription}>
+              + {t('addSubscription')}
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Top Tab Switcher */}
+      <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--dsw-color-border-primary, rgba(128, 128, 128, 0.25))', paddingBottom: '8px' }}>
+        {(['subscriptions', 'usage'] as const).map((tabKey) => {
+          const isActive = activeTab === tabKey
+          return (
+            <button
+              key={tabKey}
+              type="button"
+              onClick={() => setActiveTab(tabKey)}
+              style={isActive ? primaryBtnStyle : btnStyle}
+            >
+              {tabKey === 'subscriptions' ? t('tabSubscriptions') : t('tabUsage')}
+            </button>
+          )
+        })}
+      </div>
+
+      {activeTab === 'usage' ? (
+        <OpenDesignUsageTab
+          t={t}
+          subscriptions={(status?.subscriptions ?? draft.subscriptions).map(s => ({ id: s.id, name: s.name }))}
+          models={status?.models ?? []}
+        />
+      ) : (
+        <>
 
       {notice && (
         <div
@@ -615,6 +657,43 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
               value={draft.quotaApiBaseUrl}
               onChange={e => updateDraft({ quotaApiBaseUrl: e.target.value })}
             />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('usageRetentionDays')}</span>
+            <input
+              type="number"
+              min={0}
+              style={inputStyle}
+              value={draft.usageRetentionDays}
+              onChange={e => updateDraft({ usageRetentionDays: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('usageMaxRecords')}</span>
+            <input
+              type="number"
+              min={100}
+              style={inputStyle}
+              value={draft.usageMaxRecords}
+              onChange={e => updateDraft({ usageMaxRecords: Math.max(100, Number(e.target.value) || 10_000) })}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('usageLogDir')}</span>
+            <input
+              style={inputStyle}
+              value={draft.usageLogDir}
+              placeholder="~/.dsh/opendesign-usage"
+              onChange={e => updateDraft({ usageLogDir: e.target.value })}
+            />
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', alignSelf: 'end', paddingBottom: '6px', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={draft.usageTrackingEnabled}
+              onChange={e => updateDraft({ usageTrackingEnabled: e.target.checked })}
+            />
+            <span style={{ fontSize: '12px' }}>{t('usageTrackingEnabled')}</span>
           </label>
         </div>
       </div>
@@ -970,6 +1049,8 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           {saving ? t('saving') : t('saveSettings')}
         </button>
       </div>
+        </>
+      )}
     </div>
   )
 }

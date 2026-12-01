@@ -254,15 +254,440 @@ describe('Protocols, Failover & Unified Catalog', () => {
 
     const list = await adapter.listModels('opendesign')
     assert.deepEqual(list.map(m => m.id), ['deepseek-v4.1-flash-eco'])
+    assert.deepEqual(list[0]?.inputModalities, ['text', 'image'])
 
     const resolved = await adapter.resolveModel('opendesign', 'deepseek-v4.1-flash-eco')
     assert.equal(resolved.context?.contextWindow, 1048000)
     assert.equal(resolved.defaultMaxTokens, 128000)
-    assert.deepEqual(resolved.inputModalities, ['text'])
+    assert.deepEqual(resolved.inputModalities, ['text', 'image'])
     assert.deepEqual(
       resolved.reasoning?.efforts.map(e => e.id),
       ['off', 'low', 'medium', 'high', 'max'],
     )
     assert.equal(resolved.reasoning?.defaultEffort, 'high')
+  })
+
+  it('marks explicit text-only remote models as text-only and leaves unknown models undefined', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: [],
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      fetchImpl: async () => Response.json({
+        data: [
+          {
+            id: 'deepseek-v3',
+            architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+            enabled: true,
+          },
+          {
+            id: 'custom-unknown-model',
+            enabled: true,
+          },
+        ],
+      }),
+    })
+
+    const list = await adapter.listModels('opendesign')
+    assert.deepEqual(list.find(m => m.id === 'deepseek-v3')?.inputModalities, ['text'])
+    assert.equal(list.find(m => m.id === 'custom-unknown-model')?.inputModalities, undefined)
+
+    const resolvedTextOnly = await adapter.resolveModel('opendesign', 'deepseek-v3')
+    assert.deepEqual(resolvedTextOnly.inputModalities, ['text'])
+
+    const resolvedUnknown = await adapter.resolveModel('opendesign', 'custom-unknown-model')
+    assert.equal(resolvedUnknown.inputModalities, undefined)
+  })
+
+  it('detects image support from alternative remote metadata shapes', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: [],
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      fetchImpl: async () => Response.json({
+        data: [
+          {
+            id: 'custom-a',
+            architecture: { modality: 'text+image->text' },
+          },
+          {
+            id: 'custom-b',
+            capabilities: { vision: true },
+          },
+          {
+            id: 'custom-c',
+            metadata: { supports_images: true },
+          },
+          {
+            id: 'custom-d',
+            architecture: { input_modalities: ['TEXT', 'IMAGE'] },
+          },
+        ],
+      }),
+    })
+
+    const list = await adapter.listModels('opendesign')
+    for (const id of ['custom-a', 'custom-b', 'custom-c', 'custom-d']) {
+      assert.deepEqual(list.find(m => m.id === id)?.inputModalities, ['text', 'image'])
+      const resolved = await adapter.resolveModel('opendesign', id)
+      assert.deepEqual(resolved.inputModalities, ['text', 'image'])
+    }
+  })
+
+  it('respects explicit user config supportsImages overrides over remote/heuristic detection', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: [],
+      subscriptions: [
+        {
+          id: 's1',
+          name: 'Sub 1',
+          enabled: true,
+          apiKeyRef: 'K1',
+          weight: 100,
+          models: [
+            { id: 'deepseek-v4.1-flash-eco', supportsImages: false },
+            { id: 'deepseek-v3', supportsImages: true },
+          ],
+        },
+      ],
+    }
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      fetchImpl: async () => Response.json({
+        data: [
+          {
+            id: 'deepseek-v4.1-flash-eco',
+            architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+          },
+          {
+            id: 'deepseek-v3',
+            architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+          },
+        ],
+      }),
+    })
+
+    const list = await adapter.listModels('opendesign')
+    assert.deepEqual(list.find(m => m.id === 'deepseek-v4.1-flash-eco')?.inputModalities, ['text'])
+    assert.deepEqual(list.find(m => m.id === 'deepseek-v3')?.inputModalities, ['text', 'image'])
+
+    const resolvedEco = await adapter.resolveModel('opendesign', 'deepseek-v4.1-flash-eco')
+    assert.deepEqual(resolvedEco.inputModalities, ['text'])
+
+    const resolvedV3 = await adapter.resolveModel('opendesign', 'deepseek-v3')
+    assert.deepEqual(resolvedV3.inputModalities, ['text', 'image'])
+  })
+
+  it('encodes retained images as base64 multimodal blocks across anthropic-messages, openai-completions, and openai-responses', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: DEFAULT_OPENDESIGN_MODELS,
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    const imgBytes = Uint8Array.from([137, 80, 78, 71])
+    const expectedBase64 = Buffer.from(imgBytes).toString('base64')
+    const readIds: string[] = []
+    const capturedBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-img',
+      quotaManager: qm,
+      router,
+      getAttachments: () => ({
+        readImageRequest: async (ref) => {
+          readIds.push(ref.attachmentId)
+          return {
+            data: imgBytes,
+            mediaType: 'image/png',
+            width: 800,
+            height: 600,
+            bytes: imgBytes.byteLength,
+          }
+        },
+        imageHostPath: (ref) => `/host/attachments/${ref.attachmentId}`,
+      }),
+      mapHostPath: hostPath => hostPath.replace('/host/', '/sandbox/'),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        capturedBodies.push({ url: u, body })
+        if (u.endsWith('/messages')) {
+          return sseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10}}}',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+          ])
+        }
+        if (u.endsWith('/responses')) {
+          return sseResponse([
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}',
+            'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":2}}}',
+          ])
+        }
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"OK"}}]}',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}',
+          'data: [DONE]',
+        ])
+      },
+    })
+
+    const imgAttachment1 = {
+      attachmentId: 'sha256:11111111aaaa',
+      mediaType: 'image/png',
+      width: 1024,
+      height: 768,
+      bytes: 2048,
+      name: 'shot.png',
+    } as never
+    const imgAttachment2 = {
+      attachmentId: 'sha256:22222222bbbb',
+      mediaType: 'image/png',
+      width: 640,
+      height: 480,
+      bytes: 1024,
+      name: 'tool.png',
+    } as never
+    const offloadedAttachment = {
+      attachmentId: 'sha256:33333333cccc',
+      mediaType: 'image/png',
+      width: 500,
+      height: 400,
+      bytes: 512,
+      name: 'old.png',
+    } as never
+
+    const makeImageMessages = (): GenerateOptions['messages'] => [
+      {
+        id: 'u1' as MessageId,
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Look at this' },
+          { type: 'image', attachment: imgAttachment1 },
+          { type: 'image', attachment: offloadedAttachment, offloaded: true },
+        ],
+        source: { kind: 'user' },
+      },
+      {
+        id: 'a1' as MessageId,
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'call_1' as never, name: 'read_image', arguments: '{}' }],
+        source: { kind: 'model', provider: 'opendesign', model: 'm' },
+      },
+      {
+        id: 't1' as MessageId,
+        role: 'tool',
+        toolCallId: 'call_1' as never,
+        content: [
+          { type: 'text', text: 'Loaded image' },
+          { type: 'image', attachment: imgAttachment2 },
+        ],
+        source: { kind: 'tool', callId: 'call_1' as never },
+      },
+    ]
+
+    await collectChunks(adapter.stream({
+      provider: 'opendesign',
+      model: 'claude-sonnet-4-5',
+      messages: makeImageMessages(),
+    }))
+    await collectChunks(adapter.stream({
+      provider: 'opendesign',
+      model: 'deepseek-v4.1-flash',
+      messages: makeImageMessages(),
+    }))
+    await collectChunks(adapter.stream({
+      provider: 'opendesign',
+      model: 'gpt-5',
+      messages: makeImageMessages(),
+    }))
+
+    // Offloaded image must never be read via readImageRequest
+    assert.equal(readIds.includes('sha256:33333333cccc'), false)
+
+    // 1. Anthropic Messages
+    const anthropicMessages = capturedBodies[0]!.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>
+    const anthropicUser = anthropicMessages[0]!
+    assert.equal(anthropicUser.role, 'user')
+    assert.equal(anthropicUser.content[0]!.text, 'Look at this')
+    assert.ok(String(anthropicUser.content[1]!.text).includes('/sandbox/attachments/sha256:11111111aaaa'))
+    assert.deepEqual(anthropicUser.content[2], {
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/png', data: expectedBase64 },
+    })
+    assert.ok(String(anthropicUser.content[3]!.text).includes('image omitted to fit request image limits'))
+
+    const anthropicToolResult = anthropicMessages[2]!.content[0] as { type: string; content: Array<Record<string, unknown>> }
+    assert.equal(anthropicToolResult.type, 'tool_result')
+    assert.deepEqual(anthropicToolResult.content[2], {
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/png', data: expectedBase64 },
+    })
+
+    // 2. OpenAI Chat Completions
+    const chatMessages = capturedBodies[1]!.body.messages as Array<{ role: string; content: unknown }>
+    const chatUser = chatMessages[0]!.content as Array<Record<string, unknown>>
+    assert.deepEqual(chatUser[2], {
+      type: 'image_url',
+      image_url: { url: `data:image/png;base64,${expectedBase64}` },
+    })
+    assert.equal(chatMessages[2]!.role, 'tool')
+    assert.equal(typeof chatMessages[2]!.content, 'string')
+    assert.equal(chatMessages[3]!.role, 'user')
+    const chatFollowup = chatMessages[3]!.content as Array<Record<string, unknown>>
+    assert.deepEqual(chatFollowup[1], {
+      type: 'image_url',
+      image_url: { url: `data:image/png;base64,${expectedBase64}` },
+    })
+
+    // 3. OpenAI Responses
+    const responsesInput = capturedBodies[2]!.body.input as Array<Record<string, unknown>>
+    const respUser = responsesInput[0]!.content as Array<Record<string, unknown>>
+    assert.deepEqual(respUser[2], {
+      type: 'input_image',
+      image_url: `data:image/png;base64,${expectedBase64}`,
+    })
+    const respToolOut = responsesInput[2] as { type: string; output: Array<Record<string, unknown>> }
+    assert.equal(respToolOut.type, 'function_call_output')
+    assert.deepEqual(respToolOut.output[2], {
+      type: 'input_image',
+      image_url: `data:image/png;base64,${expectedBase64}`,
+    })
+  })
+
+  it('degrades gracefully when attachments service is unavailable or readImageRequest fails', async () => {
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: DEFAULT_OPENDESIGN_MODELS,
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    let sentBody: Record<string, unknown> | undefined
+
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-img',
+      quotaManager: qm,
+      router,
+      getAttachments: () => ({
+        readImageRequest: async () => {
+          throw new Error('ATTACHMENT_NOT_FOUND')
+        },
+      }),
+      fetchImpl: async (_url, init) => {
+        sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        return sseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":5}}}',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Fallback OK"}}',
+          'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+        ])
+      },
+    })
+
+    const chunks = await collectChunks(adapter.stream({
+      provider: 'opendesign',
+      model: 'claude-sonnet-4-5',
+      messages: [
+        {
+          id: 'u1' as MessageId,
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              attachment: {
+                attachmentId: 'sha256:missing',
+                mediaType: 'image/png',
+                width: 100,
+                height: 100,
+                bytes: 100,
+              } as never,
+            },
+          ],
+          source: { kind: 'user' },
+        },
+      ],
+    }))
+
+    assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Fallback OK')
+    const msgs = sentBody?.messages as Array<{ content: Array<{ type: string; text?: string }> }>
+    assert.equal(msgs[0]!.content[0]!.type, 'text')
+    assert.equal(msgs[0]!.content[0]!.text, '[image unavailable: sha256:missing]')
   })
 })

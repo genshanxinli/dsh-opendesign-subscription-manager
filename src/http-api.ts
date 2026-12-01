@@ -6,6 +6,7 @@ import { QuotaManager, type QuotaSnapshot } from './quota.ts'
 import { discoverWorkspaces, parseQuotaImportInput } from './quota-import.ts'
 import type { SubscriptionRouter } from './router.ts'
 import type { OpenDesignLlmAdapter } from './adapter.ts'
+import type { UsageQueryFilter, UsageStatus, UsageStore } from './usage-store.ts'
 
 export interface SubscriptionStatusView {
   readonly id: string
@@ -54,6 +55,7 @@ export interface HttpApiDeps {
   quotaManager: QuotaManager
   router: SubscriptionRouter
   adapter: OpenDesignLlmAdapter
+  usageStore?: UsageStore
   describeSecret: (ref: string) => Promise<{ configured: boolean; preview?: string }>
   resolveSecret: (ref: string) => Promise<string | undefined>
   setSecret: (ref: string, value: string) => Promise<void>
@@ -82,6 +84,35 @@ function jsonResponse(status: number, body: unknown): Response {
 
 function optionalNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+function parseUsageQueryFilter(request: Request): UsageQueryFilter {
+  const url = new URL(request.url, 'http://localhost')
+  const sp = url.searchParams
+  const num = (key: string): number | undefined => {
+    const raw = sp.get(key)
+    if (!raw) return undefined
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  const statusRaw = sp.get('status')
+  const status: UsageStatus | undefined =
+    statusRaw === 'success' || statusRaw === 'error' || statusRaw === 'aborted' ? statusRaw : undefined
+  const includeUnassignedRaw = sp.get('includeUnassigned')
+  const includeUnassigned = includeUnassignedRaw === 'false' || includeUnassignedRaw === '0' ? false : true
+
+  return {
+    ...(num('from') !== undefined ? { from: num('from') } : {}),
+    ...(num('to') !== undefined ? { to: num('to') } : {}),
+    ...(optionalNonEmptyString(sp.get('subscriptionId')) ? { subscriptionId: sp.get('subscriptionId')!.trim() } : {}),
+    ...(optionalNonEmptyString(sp.get('model')) ? { model: sp.get('model')!.trim() } : {}),
+    ...(optionalNonEmptyString(sp.get('sessionGroup')) ? { sessionGroup: sp.get('sessionGroup')!.trim() } : {}),
+    ...(status ? { status } : {}),
+    includeUnassigned,
+    ...(optionalNonEmptyString(sp.get('search')) ? { search: sp.get('search')!.trim() } : {}),
+    ...(num('limit') !== undefined ? { limit: num('limit') } : {}),
+    ...(num('offset') !== undefined ? { offset: num('offset') } : {}),
+  }
 }
 
 export async function buildStatusPayload(deps: HttpApiDeps): Promise<OpenDesignStatusPayload> {
@@ -229,6 +260,7 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
           await deps.setSecret(ref, value)
         }
         deps.adapter.invalidateModelCache()
+        void deps.adapter.refreshModels().catch(() => undefined)
         return jsonResponse(200, { ok: true, ref, configured: Boolean(value) })
       }),
     }),
@@ -384,6 +416,99 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
           workspaces,
           ...(quota ? { quota } : {}),
         })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.usage',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
+        const filter = parseUsageQueryFilter(request)
+        return jsonResponse(200, deps.usageStore.query(filter))
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.usage.session',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
+        const url = new URL(request.url, 'http://localhost')
+        const sessionGroup = optionalNonEmptyString(url.searchParams.get('sessionGroup'))
+        if (!sessionGroup) return jsonResponse(400, { error: 'sessionGroup is required' })
+        const filter = parseUsageQueryFilter(request)
+        return jsonResponse(200, {
+          sessionGroup,
+          records: deps.usageStore.getSessionRecords(sessionGroup, { from: filter.from, to: filter.to }),
+        })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.usage.export',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
+        const url = new URL(request.url, 'http://localhost')
+        const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json'
+        const filter = parseUsageQueryFilter(request)
+        const content = deps.usageStore.exportRecords(format, filter)
+        const dateTag = new Date().toISOString().slice(0, 10)
+        return new Response(content, {
+          status: 200,
+          headers: {
+            'content-type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8',
+            'content-disposition': `attachment; filename="opendesign-usage-${dateTag}.${format}"`,
+            'cache-control': 'no-store',
+          },
+        })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.usage.clear',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
+        const body = await readJsonBody(request)
+        const before = typeof body.before === 'number' && Number.isFinite(body.before) ? body.before : undefined
+        const sessionGroup = optionalNonEmptyString(body.sessionGroup)
+        const result = await deps.usageStore.clear(
+          before !== undefined || sessionGroup ? { before, sessionGroup } : undefined,
+        )
+        return jsonResponse(200, { ok: true, ...result })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.usage.sync',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
+        const body = await readJsonBody(request)
+        const subId = optionalNonEmptyString(body.subscriptionId)
+        const options = deps.getOptions()
+        if (subId) {
+          const sub = options.subscriptions.find(s => s.id === subId)
+          if (!sub) return jsonResponse(404, { error: `Subscription "${subId}" not found` })
+          const res = await deps.usageStore.syncSubscriptionBilling(sub, options, deps.resolveSecret)
+          return jsonResponse(200, {
+            ok: !res.error,
+            syncedSubscriptions: 1,
+            fetchedEntries: res.fetched,
+            matchedRecords: res.matched,
+            learnedModels: res.learnedModels,
+            errors: res.error ? [res.error] : [],
+          })
+        }
+        const result = await deps.usageStore.syncAllBilling(options, deps.resolveSecret)
+        return jsonResponse(200, { ok: true, ...result })
       }),
     }),
   ]

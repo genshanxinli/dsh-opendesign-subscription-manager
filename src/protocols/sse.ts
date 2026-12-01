@@ -151,6 +151,87 @@ export function collectSystemText(options: Pick<GenerateOptions, 'system' | 'mes
   return parts.length > 0 ? parts.join('\n\n') : undefined
 }
 
+export interface UpstreamCostMeta {
+  readonly cost?: number
+  readonly currency?: string
+  readonly requestId?: string
+  readonly costBreakdown?: {
+    readonly input?: number
+    readonly cacheRead?: number
+    readonly cacheWrite?: number
+    readonly output?: number
+  }
+}
+
+function parseCostNum(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value)
+    if (Number.isFinite(n) && n >= 0) return n
+  }
+  return undefined
+}
+
+export function extractUsageCost(usageObj: unknown, requestId?: string): UpstreamCostMeta | undefined {
+  if (!usageObj || typeof usageObj !== 'object' || Array.isArray(usageObj)) {
+    return requestId ? { requestId } : undefined
+  }
+  const u = usageObj as Record<string, unknown>
+  const details = (u.cost_details && typeof u.cost_details === 'object' && !Array.isArray(u.cost_details))
+    ? u.cost_details as Record<string, unknown>
+    : undefined
+
+  const cost = parseCostNum(u.cost)
+    ?? parseCostNum(u.total_cost)
+    ?? parseCostNum(u.credits_used)
+    ?? parseCostNum(details?.upstream_inference_cost)
+    ?? parseCostNum(details?.total_cost)
+
+  const input = parseCostNum(details?.input_cost ?? details?.upstream_inference_prompt_cost)
+  const output = parseCostNum(details?.output_cost ?? details?.upstream_inference_completions_cost)
+  const cacheRead = parseCostNum(details?.cache_read_cost)
+  const cacheWrite = parseCostNum(details?.cache_write_cost)
+  const currency = typeof u.currency === 'string' && u.currency.trim() !== '' ? u.currency.trim() : undefined
+
+  const hasBreakdown = input !== undefined || output !== undefined || cacheRead !== undefined || cacheWrite !== undefined
+  if (cost === undefined && !hasBreakdown && !requestId) return undefined
+
+  return {
+    ...(cost !== undefined ? { cost } : {}),
+    ...(currency ? { currency } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(hasBreakdown
+      ? {
+          costBreakdown: {
+            ...(input !== undefined ? { input } : {}),
+            ...(cacheRead !== undefined ? { cacheRead } : {}),
+            ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+            ...(output !== undefined ? { output } : {}),
+          },
+        }
+      : {}),
+  }
+}
+
+export function extractHeaderMeta(headers: Headers): UpstreamCostMeta | undefined {
+  const cost = parseCostNum(headers.get('x-cost'))
+    ?? parseCostNum(headers.get('x-usage-cost'))
+    ?? parseCostNum(headers.get('x-request-cost'))
+    ?? parseCostNum(headers.get('x-credits-used'))
+    ?? parseCostNum(headers.get('x-opendesign-cost'))
+  const currency = headers.get('x-cost-currency')?.trim() || undefined
+  const requestId = headers.get('x-request-id')?.trim()
+    || headers.get('request-id')?.trim()
+    || undefined
+
+  if (cost === undefined && !requestId) return undefined
+  return {
+    ...(cost !== undefined ? { cost } : {}),
+    ...(currency ? { currency } : {}),
+    ...(requestId ? { requestId } : {}),
+  }
+}
+
 export function isRetryableFailoverError(error: unknown): boolean {
   if (error instanceof LlmError) {
     const status = error.failure.status

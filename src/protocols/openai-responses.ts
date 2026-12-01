@@ -9,23 +9,64 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { ProtocolCallContext } from './openai-completions.ts'
-import { collectSystemText, parseSseStream, throwHttpLlmError } from './sse.ts'
+import { fallbackImagePlaceholder, type ResolvedImageContext } from './images.ts'
+import { collectSystemText, extractUsageCost, parseSseStream, throwHttpLlmError } from './sse.ts'
 
-function projectResponsesInput(options: GenerateOptions): Array<Record<string, unknown>> {
+function projectResponsesInput(
+  options: GenerateOptions,
+  resolvedImages?: ResolvedImageContext,
+): Array<Record<string, unknown>> {
   const input: Array<Record<string, unknown>> = []
+
+  const hasResolvedImage = (content: readonly ContentBlock[]): boolean =>
+    content.some(b =>
+      b.type === 'image'
+      && b.offloaded !== true
+      && resolvedImages?.images.has(String(b.attachment.attachmentId)),
+    )
+
+  const buildMultimodalParts = (content: readonly ContentBlock[]): Array<Record<string, unknown>> => {
+    const parts: Array<Record<string, unknown>> = []
+    for (const b of content) {
+      if (b.type === 'text') {
+        parts.push({ type: 'input_text', text: b.text })
+      } else if (b.type === 'file') {
+        parts.push({ type: 'input_text', text: `[file: ${b.attachment.name}]` })
+      } else if (b.type === 'image') {
+        const img = b.offloaded !== true
+          ? resolvedImages?.images.get(String(b.attachment.attachmentId))
+          : undefined
+        if (img) {
+          parts.push({ type: 'input_text', text: img.handleText })
+          parts.push({
+            type: 'input_image',
+            image_url: `data:${img.mediaType};base64,${img.base64}`,
+          })
+        } else {
+          parts.push({ type: 'input_text', text: fallbackImagePlaceholder(b, resolvedImages) })
+        }
+      }
+    }
+    return parts
+  }
+
   for (const msg of options.messages as readonly RequestMessage[]) {
     if (msg.role === 'system') continue
     if (msg.role === 'developer' || msg.role === 'user') {
-      const text = msg.content
-        .map((b) => {
-          if (b.type === 'text') return b.text
-          if (b.type === 'file') return `[file: ${b.attachment.name}]`
-          if (b.type === 'image') return `[image: ${b.attachment.attachmentId}]`
-          return ''
-        })
-        .filter(Boolean)
-        .join('\n')
-      input.push({ role: msg.role, content: text })
+      if (hasResolvedImage(msg.content)) {
+        input.push({ role: msg.role, content: buildMultimodalParts(msg.content) })
+      } else {
+        const text = msg.content
+          .map((b) => {
+            if (b.type === 'text') return b.text
+            if (b.type === 'file') return `[file: ${b.attachment.name}]`
+            if (b.type === 'image') return fallbackImagePlaceholder(b, resolvedImages)
+            return ''
+          })
+          .filter(Boolean)
+          .join('\n')
+        input.push({ role: msg.role, content: text })
+      }
       continue
     }
     if (msg.role === 'assistant') {
@@ -49,15 +90,28 @@ function projectResponsesInput(options: GenerateOptions): Array<Record<string, u
       continue
     }
     if (msg.role === 'tool') {
-      const text = msg.content
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
-      input.push({
-        type: 'function_call_output',
-        call_id: msg.toolCallId,
-        output: text,
-      })
+      if (hasResolvedImage(msg.content)) {
+        input.push({
+          type: 'function_call_output',
+          call_id: msg.toolCallId,
+          output: buildMultimodalParts(msg.content),
+        })
+      } else {
+        const text = msg.content
+          .map((b) => {
+            if (b.type === 'text') return b.text
+            if (b.type === 'file') return `[file: ${b.attachment.name}]`
+            if (b.type === 'image') return fallbackImagePlaceholder(b, resolvedImages)
+            return ''
+          })
+          .filter(Boolean)
+          .join('\n')
+        input.push({
+          type: 'function_call_output',
+          call_id: msg.toolCallId,
+          output: text,
+        })
+      }
     }
   }
   return input
@@ -70,7 +124,7 @@ export async function* streamOpenAiResponses(ctx: ProtocolCallContext): AsyncIte
 
   const body: Record<string, unknown> = {
     model: ctx.model,
-    input: projectResponsesInput(ctx.options),
+    input: projectResponsesInput(ctx.options, ctx.resolvedImages),
     stream: true,
   }
   if (instructions) body.instructions = instructions
@@ -171,6 +225,7 @@ export async function* streamOpenAiResponses(ctx: ProtocolCallContext): AsyncIte
       yield { type: 'tool-call-delta', index: tc.blockIndex, id: tc.id, argumentsDelta: delta }
     } else if (type === 'response.completed' || type === 'response.incomplete') {
       const resp = parsed.response as {
+        id?: string
         status?: string
         incomplete_details?: { reason?: string }
         usage?: {
@@ -198,6 +253,10 @@ export async function* streamOpenAiResponses(ctx: ProtocolCallContext): AsyncIte
             ? { reasoningTokens: resp.usage.output_tokens_details.reasoning_tokens }
             : {}),
         }
+        const costMeta = extractUsageCost(resp.usage, typeof resp.id === 'string' ? resp.id : undefined)
+        if (costMeta) ctx.onCost?.(costMeta)
+      } else if (typeof resp?.id === 'string' && resp.id) {
+        ctx.onCost?.({ requestId: resp.id })
       }
     } else if (type === 'response.failed' || type === 'error') {
       const errObj = parsed.error as { message?: string } | undefined

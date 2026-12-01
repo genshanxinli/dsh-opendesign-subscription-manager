@@ -4,6 +4,7 @@ import { type PluginOptions } from './config.ts';
 import { QuotaManager, type QuotaSnapshot } from './quota.ts';
 import type { SubscriptionRouter } from './router.ts';
 import type { OpenDesignLlmAdapter } from './adapter.ts';
+import type { UsageStore } from './usage-store.ts';
 export interface SubscriptionStatusView {
     readonly id: string;
     readonly name: string;
@@ -49,6 +50,7 @@ export interface HttpApiDeps {
     quotaManager: QuotaManager;
     router: SubscriptionRouter;
     adapter: OpenDesignLlmAdapter;
+    usageStore?: UsageStore;
     describeSecret: (ref: string) => Promise<{
         configured: boolean;
         preview?: string;

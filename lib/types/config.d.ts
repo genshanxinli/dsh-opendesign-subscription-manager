@@ -1,5 +1,12 @@
 import z from '@deepseek-ai/schemastery';
 export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses';
+export interface ModelPricing {
+    inputPer1M?: number;
+    cacheReadPer1M?: number;
+    cacheWritePer1M?: number;
+    outputPer1M?: number;
+    currency?: string;
+}
 export interface ModelConfigEntry {
     id: string;
     name?: string;
@@ -8,6 +15,7 @@ export interface ModelConfigEntry {
     maxTokens?: number;
     supportsImages?: boolean;
     reasoningEfforts?: string[];
+    pricing?: ModelPricing;
 }
 export interface SubscriptionConfigEntry {
     id: string;
@@ -32,6 +40,10 @@ export interface PluginOptions {
     cooldownBaseMs: number;
     cooldownMaxMs: number;
     quotaPollIntervalMs: number;
+    usageTrackingEnabled?: boolean;
+    usageLogDir?: string;
+    usageRetentionDays?: number;
+    usageMaxRecords?: number;
     defaultModels: ModelConfigEntry[];
     subscriptions: SubscriptionConfigEntry[];
 }

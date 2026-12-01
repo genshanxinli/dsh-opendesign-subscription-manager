@@ -9,10 +9,13 @@ import { SubscriptionRouter } from './router.ts'
 import { OpenDesignLlmAdapter } from './adapter.ts'
 import { registerHttpApi } from './http-api.ts'
 import { PROVIDER_ID } from './protocols/discovery.ts'
+import type { AttachmentStoreLike } from './protocols/images.ts'
+import { UsageStore } from './usage-store.ts'
 
 export { Config, DEFAULT_OPENDESIGN_MODELS } from './config.ts'
 export type {
   ModelConfigEntry,
+  ModelPricing,
   PluginOptions,
   ProtocolKind,
   SubscriptionConfigEntry,
@@ -23,6 +26,23 @@ export { SubscriptionRouter, computePrefixHash, sessionRoutingKey } from './rout
 export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts'
 export { OpenDesignLlmAdapter } from './adapter.ts'
 export { PROVIDER_ID } from './protocols/discovery.ts'
+export { UsageStore, calculateCost, parseRemoteBillingUsagePayload } from './usage-store.ts'
+export type {
+  BillingSyncResult,
+  CostBreakdown,
+  CostSource,
+  ModelUsageSummary,
+  RemoteBillingUsageEntry,
+  SessionUsageSummary,
+  SubscriptionQuotaAtCall,
+  SubscriptionUsageSummary,
+  UsageOverviewPayload,
+  UsageQueryFilter,
+  UsageRecord,
+  UsageStatus,
+  UsageTokenMetrics,
+  UsageTotals,
+} from './usage-store.ts'
 
 export const name = 'opendesign-subscriptions'
 export const inject = ['llm']
@@ -75,16 +95,33 @@ export function apply(ctx: Context, config: Config): void {
 
   const quotaManager = new QuotaManager({ resolveSecret })
   const router = new SubscriptionRouter({ quotaManager })
+  const usageStore = new UsageStore({
+    getOptions,
+    onLog: (level, message) => {
+      if (level === 'warn') ctx.logger.warn(`[opendesign] ${message}`)
+      else ctx.logger.info(`[opendesign] ${message}`)
+    },
+  })
+  void usageStore.load().catch((error) => {
+    ctx.logger.warn('[opendesign] failed to load usage history', error)
+  })
 
   const adapter = new OpenDesignLlmAdapter({
     getOptions,
     resolveSecret,
     quotaManager,
     router,
+    usageStore,
+    getAttachments: () => ctx.get('attachments') as AttachmentStoreLike | undefined,
+    mapHostPath: (hostPath: string) => {
+      const fs = ctx.get('fs') as { processPathFromHostPath?(hostPath: string): string | undefined } | undefined
+      return fs?.processPathFromHostPath?.(hostPath)
+    },
     onLog: (level, message) => {
       if (level === 'warn') ctx.logger.warn(`[opendesign] ${message}`)
       else ctx.logger.info(`[opendesign] ${message}`)
     },
+    onModelsUpdated: () => ctx.emit('llm/models-updated', PROVIDER_ID),
   })
 
   // Register settings schema integration without auto-generating duplicate generic form
@@ -112,6 +149,7 @@ export function apply(ctx: Context, config: Config): void {
         quotaManager,
         router,
         adapter,
+        usageStore,
         describeSecret,
         resolveSecret,
         setSecret,
@@ -125,7 +163,10 @@ export function apply(ctx: Context, config: Config): void {
   let pollTimer: NodeJS.Timeout | undefined
   const runQuotaRefresh = async (): Promise<void> => {
     try {
-      await quotaManager.refreshAll(getOptions())
+      const opts = getOptions()
+      await quotaManager.refreshAll(opts)
+      await adapter.refreshModels().catch(() => undefined)
+      await usageStore.syncAllBilling(opts, resolveSecret).catch(() => undefined)
     } catch (error) {
       ctx.logger.warn('[opendesign] periodic quota refresh failed', error)
     }

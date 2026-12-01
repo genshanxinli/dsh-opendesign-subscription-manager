@@ -23,6 +23,10 @@ export interface PluginConfigDraft {
     cooldownBaseMs: number;
     cooldownMaxMs: number;
     quotaPollIntervalMs: number;
+    usageTrackingEnabled: boolean;
+    usageLogDir: string;
+    usageRetentionDays: number;
+    usageMaxRecords: number;
     subscriptions: SubscriptionConfigDraft[];
 }
 export interface OpenDesignSettingsPanelProps {

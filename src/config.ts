@@ -2,6 +2,14 @@ import z from '@deepseek-ai/schemastery'
 
 export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses'
 
+export interface ModelPricing {
+  inputPer1M?: number
+  cacheReadPer1M?: number
+  cacheWritePer1M?: number
+  outputPer1M?: number
+  currency?: string
+}
+
 export interface ModelConfigEntry {
   id: string
   name?: string
@@ -10,6 +18,7 @@ export interface ModelConfigEntry {
   maxTokens?: number
   supportsImages?: boolean
   reasoningEfforts?: string[]
+  pricing?: ModelPricing
 }
 
 export interface SubscriptionConfigEntry {
@@ -36,9 +45,21 @@ export interface PluginOptions {
   cooldownBaseMs: number
   cooldownMaxMs: number
   quotaPollIntervalMs: number
+  usageTrackingEnabled?: boolean
+  usageLogDir?: string
+  usageRetentionDays?: number
+  usageMaxRecords?: number
   defaultModels: ModelConfigEntry[]
   subscriptions: SubscriptionConfigEntry[]
 }
+
+const ModelPricingSchema = z.object({
+  inputPer1M: z.number().min(0),
+  cacheReadPer1M: z.number().min(0),
+  cacheWritePer1M: z.number().min(0),
+  outputPer1M: z.number().min(0),
+  currency: z.string(),
+})
 
 const ProtocolSchema = z.union([
   z.const('openai-completions' as const),
@@ -54,6 +75,7 @@ const ModelConfigSchema = z.object({
   maxTokens: z.number().min(1),
   supportsImages: z.boolean(),
   reasoningEfforts: z.array(z.string()),
+  pricing: ModelPricingSchema,
 })
 
 const SubscriptionConfigSchema = z.object({
@@ -77,6 +99,7 @@ export const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[] = [
     name: 'DeepSeek V4.1 Flash',
     contextWindow: 131072,
     maxTokens: 16384,
+    supportsImages: true,
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
   },
   {
@@ -112,6 +135,10 @@ export const Config = z.object({
   cooldownBaseMs: z.number().min(1000).default(60_000).volatile(),
   cooldownMaxMs: z.number().min(5000).default(900_000).volatile(),
   quotaPollIntervalMs: z.number().min(10_000).default(120_000).volatile(),
+  usageTrackingEnabled: z.boolean().default(true).volatile(),
+  usageLogDir: z.string().default('').volatile(),
+  usageRetentionDays: z.number().min(0).default(30).volatile(),
+  usageMaxRecords: z.number().min(100).default(10_000).volatile(),
   defaultModels: z.array(ModelConfigSchema).default(DEFAULT_OPENDESIGN_MODELS).volatile(),
   subscriptions: z.array(SubscriptionConfigSchema).default([]).volatile(),
 }) as unknown as z<Config>
@@ -134,6 +161,10 @@ export function readPluginOptions(config: Config | PluginOptions): PluginOptions
     cooldownBaseMs: unwrapVolatile(c.cooldownBaseMs as number),
     cooldownMaxMs: unwrapVolatile(c.cooldownMaxMs as number),
     quotaPollIntervalMs: unwrapVolatile(c.quotaPollIntervalMs as number),
+    usageTrackingEnabled: unwrapVolatile(c.usageTrackingEnabled as boolean) ?? true,
+    usageLogDir: unwrapVolatile(c.usageLogDir as string) ?? '',
+    usageRetentionDays: unwrapVolatile(c.usageRetentionDays as number) ?? 30,
+    usageMaxRecords: unwrapVolatile(c.usageMaxRecords as number) ?? 10_000,
     defaultModels: unwrapVolatile(c.defaultModels as ModelConfigEntry[]) ?? DEFAULT_OPENDESIGN_MODELS,
     subscriptions: unwrapVolatile(c.subscriptions as SubscriptionConfigEntry[]) ?? [],
   }

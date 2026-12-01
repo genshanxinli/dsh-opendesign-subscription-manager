@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   LlmAdapter,
   LlmError,
@@ -9,41 +10,78 @@ import {
   type StreamChunk,
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import type { ModelConfigEntry, PluginOptions, ProtocolKind } from './config.ts'
+import type { ModelConfigEntry, ModelPricing, PluginOptions, ProtocolKind } from './config.ts'
 import { resolveProtocolForRequest, resolveSubscriptionBaseUrl } from './config.ts'
+import type { AttachmentStoreLike, ResolvedImageContext } from './protocols/images.ts'
+import { MAX_REQUEST_IMAGE_BYTES, resolveRequestImages } from './protocols/images.ts'
 import type { QuotaManager, ResolveSecret } from './quota.ts'
 import type { SubscriptionRouter } from './router.ts'
-import { DEFAULT_REASONING_EFFORTS, discoverUnifiedModels, PROVIDER_ID } from './protocols/discovery.ts'
+import {
+  DEFAULT_REASONING_EFFORTS,
+  discoverUnifiedModels,
+  isKnownMultimodalModelId,
+  MODEL_DISCOVERY_TIMEOUT_MS,
+  PROVIDER_ID,
+  toInputModalities,
+} from './protocols/discovery.ts'
 import { streamOpenAiCompletions } from './protocols/openai-completions.ts'
 import { streamOpenAiResponses } from './protocols/openai-responses.ts'
 import { streamAnthropicMessages } from './protocols/anthropic-messages.ts'
-import { isRetryableFailoverError, parseRetryAfterMs } from './protocols/sse.ts'
+import { extractHeaderMeta, isRetryableFailoverError, parseRetryAfterMs, type UpstreamCostMeta } from './protocols/sse.ts'
+import { calculateCost, resolveSessionGroup, snapshotQuotaAtCall, type UsageRecord, type UsageStatus, type UsageStore, type UsageTokenMetrics } from './usage-store.ts'
 
 export interface OpenDesignAdapterDeps {
   getOptions: () => PluginOptions
   resolveSecret: ResolveSecret
   quotaManager: QuotaManager
   router: SubscriptionRouter
+  usageStore?: UsageStore
+  getAttachments?: () => AttachmentStoreLike | undefined
+  mapHostPath?: (hostPath: string) => string | undefined
   fetchImpl?: typeof fetch
   onLog?: (level: 'info' | 'warn', message: string) => void
+  onModelsUpdated?: () => void
+  catalogCacheTtlMs?: number
+  discoveryTimeoutMs?: number
+  now?: () => number
 }
 
-const CATALOG_CACHE_TTL_MS = 60_000
+const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60_000
+const FAILURE_RETRY_COOLDOWN_MS = 10_000
+
+function computeCatalogSignature(models: readonly LlmModelInfo[]): string {
+  return JSON.stringify(models.map(m => ({
+    id: m.id,
+    name: m.name,
+    inputModalities: m.inputModalities,
+  })))
+}
 
 export class OpenDesignLlmAdapter extends LlmAdapter {
   private readonly deps: OpenDesignAdapterDeps
+  private readonly catalogCacheTtlMs: number
+  private readonly discoveryTimeoutMs: number
+  private readonly now: () => number
   private cachedModels: LlmModelInfo[] = []
   private cachedMeta = new Map<string, ModelConfigEntry>()
+  private lastGoodRemoteBySub = new Map<string, ModelConfigEntry[]>()
+  private hasRemoteCatalog = false
   private cacheFetchedAt = 0
+  private lastAttemptAt = 0
+  private catalogSignature = ''
   private inflightDiscovery: Promise<void> | undefined
 
   constructor(deps: OpenDesignAdapterDeps) {
     super()
     this.deps = deps
+    this.catalogCacheTtlMs = Math.max(1000, deps.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS)
+    this.discoveryTimeoutMs = Math.max(100, deps.discoveryTimeoutMs ?? MODEL_DISCOVERY_TIMEOUT_MS)
+    this.now = deps.now ?? (() => Date.now())
   }
 
   invalidateModelCache(): void {
     this.cacheFetchedAt = 0
+    this.lastAttemptAt = 0
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -54,23 +92,66 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     }
   }
 
-  private async ensureCatalog(signal?: AbortSignal, force = false): Promise<void> {
-    const now = Date.now()
-    if (!force && this.cacheFetchedAt > 0 && now - this.cacheFetchedAt < CATALOG_CACHE_TTL_MS) {
-      return
-    }
+  private async runDiscovery(emitOnChange: boolean): Promise<void> {
     if (!this.inflightDiscovery) {
       this.inflightDiscovery = (async () => {
         try {
-          const { models, metadataById } = await discoverUnifiedModels(
-            this.deps.getOptions(),
+          const options = this.deps.getOptions()
+          const enabledIds = new Set(options.subscriptions.filter(s => s.enabled).map(s => s.id))
+          for (const key of this.lastGoodRemoteBySub.keys()) {
+            if (!enabledIds.has(key)) this.lastGoodRemoteBySub.delete(key)
+          }
+
+          // Never forward a caller's AbortSignal into shared discovery so one aborted
+          // request cannot cancel/poison the catalog for other callers.
+          const result = await discoverUnifiedModels(
+            options,
             this.deps.resolveSecret,
             this.deps.fetchImpl,
-            signal,
+            undefined,
+            this.lastGoodRemoteBySub,
+            this.discoveryTimeoutMs,
           )
-          this.cachedModels = models
-          this.cachedMeta = metadataById
-          this.cacheFetchedAt = Date.now()
+          const now = this.now()
+          this.lastAttemptAt = now
+
+          for (const res of result.remoteResults) {
+            if (res.ok && res.models.length > 0) {
+              this.lastGoodRemoteBySub.set(res.subscriptionId, res.models)
+            } else if (res.error) {
+              this.deps.onLog?.('warn', `Model discovery failed for subscription=${res.subscriptionId}: ${res.error}`)
+            }
+          }
+
+          if (result.enabledSubscriptionCount === 0) {
+            this.cachedModels = result.models
+            this.cachedMeta = result.metadataById
+            this.hasRemoteCatalog = false
+            this.cacheFetchedAt = now
+          } else if (result.remoteSuccessCount > 0) {
+            this.cachedModels = result.models
+            this.cachedMeta = result.metadataById
+            this.hasRemoteCatalog = true
+            this.cacheFetchedAt = now
+          } else {
+            // All enabled remote subscriptions failed: preserve last-known-good models and keep cache stale
+            // so subsequent refreshes after FAILURE_RETRY_COOLDOWN_MS can heal automatically.
+            if (this.hasRemoteCatalog && this.cachedModels.length > 0) {
+              if (result.models.length > 0) {
+                this.cachedModels = result.models
+                this.cachedMeta = result.metadataById
+              }
+            } else {
+              this.cachedModels = result.models
+              this.cachedMeta = result.metadataById
+            }
+          }
+
+          const nextSignature = computeCatalogSignature(this.cachedModels)
+          if (emitOnChange && this.catalogSignature !== '' && nextSignature !== this.catalogSignature) {
+            this.deps.onModelsUpdated?.()
+          }
+          this.catalogSignature = nextSignature
         } finally {
           this.inflightDiscovery = undefined
         }
@@ -79,23 +160,42 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     await this.inflightDiscovery
   }
 
+  private async ensureCatalog(force = false): Promise<void> {
+    const now = this.now()
+    if (!force && this.cacheFetchedAt > 0 && now - this.cacheFetchedAt < this.catalogCacheTtlMs) {
+      return
+    }
+    const enabledCount = this.deps.getOptions().subscriptions.filter(s => s.enabled).length
+    if (!force && enabledCount > 0 && this.hasRemoteCatalog && this.cachedModels.length > 0) {
+      // Stale-while-revalidate: serve warm cached models immediately and refresh in background.
+      if (!this.inflightDiscovery && (this.cacheFetchedAt === 0 || now - this.lastAttemptAt >= FAILURE_RETRY_COOLDOWN_MS)) {
+        void this.runDiscovery(true).catch(() => undefined)
+      }
+      return
+    }
+    if (!force && enabledCount > 0 && this.cachedModels.length > 0 && now - this.lastAttemptAt < FAILURE_RETRY_COOLDOWN_MS) {
+      return
+    }
+    await this.runDiscovery(force)
+  }
+
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     if (provider !== PROVIDER_ID) return []
-    await this.ensureCatalog()
+    await this.ensureCatalog(false)
     return this.cachedModels
   }
 
-  async refreshModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
-    await this.ensureCatalog(signal, true)
+  async refreshModels(_signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
+    await this.runDiscovery(true)
     return this.cachedModels
   }
 
   override async resolveModel(
     provider: string,
     model: string,
-    signal?: AbortSignal,
+    _signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
-    await this.ensureCatalog(signal)
+    await this.ensureCatalog(false)
     const options = this.deps.getOptions()
     const meta = this.cachedMeta.get(model)
       ?? options.defaultModels.find(m => m.id === model)
@@ -115,15 +215,16 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         ? (efforts[0] as ReasoningEffortId)
         : undefined
 
+    const supportsImages = meta?.supportsImages ?? (isKnownMultimodalModelId(model) ? true : undefined)
+    const inputModalities = toInputModalities(supportsImages)
+
     const resolved: LlmResolvedModelInfo = {
       provider,
       id: model,
       name: meta?.name ?? model,
       ...(meta?.contextWindow !== undefined ? { context: { contextWindow: meta.contextWindow } } : {}),
       ...(meta?.maxTokens !== undefined ? { defaultMaxTokens: meta.maxTokens } : {}),
-      ...(meta?.supportsImages
-        ? { inputModalities: ['text', 'image'] }
-        : { inputModalities: ['text'] }),
+      ...(inputModalities ? { inputModalities: [...inputModalities] } : {}),
       ...(efforts.length > 0
         ? {
             reasoning: {
@@ -139,26 +240,62 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     return resolved
   }
 
+  override imageRequestTarget(
+    _provider: string,
+    _model: string,
+    image: Parameters<LlmAdapter['imageRequestTarget']>[2],
+  ): ReturnType<LlmAdapter['imageRequestTarget']> {
+    const rawBytes = typeof image.bytes === 'number' && Number.isFinite(image.bytes) && image.bytes > 0
+      ? image.bytes
+      : MAX_REQUEST_IMAGE_BYTES
+    const cappedBytes = Math.min(rawBytes, MAX_REQUEST_IMAGE_BYTES)
+    return {
+      width: image.width,
+      height: image.height,
+      maxImageBytes: cappedBytes,
+      imageTargetBytes: cappedBytes,
+    }
+  }
+
+  private getModelPricing(modelId: string, options: PluginOptions): ModelPricing | undefined {
+    for (const sub of options.subscriptions) {
+      const m = sub.models?.find(item => item.id === modelId)
+      if (m?.pricing) return m.pricing
+    }
+    const def = options.defaultModels.find(item => item.id === modelId)
+    if (def?.pricing) return def.pricing
+    const learned = this.deps.usageStore?.getLearnedPricing(modelId)
+    if (learned) return learned
+    return this.cachedMeta.get(modelId)?.pricing
+  }
+
   private streamProtocol(
     protocol: ProtocolKind,
     baseUrl: string,
     apiKey: string,
     options: GenerateOptions,
     subscriptionId: string,
+    resolvedImages?: ResolvedImageContext,
+    onCost?: (meta: UpstreamCostMeta) => void,
+    onHeaderMeta?: (meta: UpstreamCostMeta) => void,
   ): AsyncIterable<StreamChunk> {
     const ctx = {
       baseUrl,
       apiKey,
       model: options.model,
       options,
+      resolvedImages,
       fetchImpl: this.deps.fetchImpl,
       onHeaders: (headers: Headers) => {
         this.deps.quotaManager.observeResponseHeaders(subscriptionId, headers)
+        const headerMeta = extractHeaderMeta(headers)
+        if (headerMeta) onHeaderMeta?.(headerMeta)
         const retryMs = parseRetryAfterMs(headers)
         if (retryMs !== undefined) {
           this.deps.onLog?.('info', `Observed Retry-After=${retryMs}ms on ${subscriptionId}`)
         }
       },
+      onCost,
     }
     switch (protocol) {
       case 'anthropic-messages':
@@ -181,6 +318,15 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       )
     }
 
+    const resolvedImages = await resolveRequestImages({
+      messages: options.messages,
+      attachments: this.deps.getAttachments?.(),
+      mapHostPath: this.deps.mapHostPath,
+      getTarget: ref => this.imageRequestTarget(options.provider, options.model, ref),
+      signal: options.signal,
+      onWarn: msg => this.deps.onLog?.('warn', msg),
+    })
+
     const excluded = new Set<string>()
     let lastError: unknown
 
@@ -196,15 +342,89 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       excluded.add(subscription.id)
       this.deps.router.recordAttempt(subscription.id)
 
+      const startedAt = Date.now()
+      const protocol = resolveProtocolForRequest(subscription, options.model, pluginOptions)
+      const { sessionGroup, isUnassignedSession } = resolveSessionGroup(
+        options.sessionId ? String(options.sessionId) : undefined,
+        options.purpose ? String(options.purpose) : undefined,
+      )
+      let firstTokenAt: number | undefined
+      let observedUsage: TokenUsage | undefined
+      let upstreamCost: UpstreamCostMeta | undefined
+      let providerRequestId: string | undefined
+      let recorded = false
+
+      const emitUsageRecord = (status: UsageStatus, httpStatus?: number, errorMsg?: string): void => {
+        if (recorded || !this.deps.usageStore) return
+        recorded = true
+        const finishedAt = Date.now()
+        const inputTokens = observedUsage?.inputTokens ?? 0
+        const cacheReadTokens = observedUsage?.cacheReadTokens ?? 0
+        const cacheWriteTokens = observedUsage?.cacheWriteTokens ?? 0
+        const outputTokens = observedUsage?.outputTokens ?? 0
+        const reasoningTokens = observedUsage?.reasoningTokens ?? 0
+        const totalTokens = observedUsage?.totalTokens
+          ?? (inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens)
+        const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens
+        const metrics: UsageTokenMetrics = {
+          inputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          outputTokens,
+          reasoningTokens,
+          totalTokens,
+          cacheHitRatio: promptTotal > 0 ? cacheReadTokens / promptTotal : 0,
+        }
+
+        const pricing = status === 'success' ? this.getModelPricing(options.model, pluginOptions) : undefined
+        const effectiveUpstream = status === 'success'
+          ? upstreamCost
+          : upstreamCost?.cost !== undefined
+            ? upstreamCost
+            : undefined
+        const cost = calculateCost(metrics, pricing, effectiveUpstream)
+
+        const record: UsageRecord = {
+          id: randomUUID(),
+          timestamp: startedAt,
+          ...(options.sessionId ? { sessionId: String(options.sessionId) } : {}),
+          sessionGroup,
+          isUnassignedSession,
+          ...(options.purpose ? { purpose: String(options.purpose) } : {}),
+          ...(providerRequestId ? { providerRequestId } : {}),
+          subscriptionId: subscription.id,
+          subscriptionName: subscription.name || subscription.id,
+          model: options.model,
+          ...(options.reasoningEffort ? { reasoningEffort: String(options.reasoningEffort) } : {}),
+          protocol,
+          routingReason: reason,
+          attempt: attempt + 1,
+          isFailover: attempt > 0,
+          status,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(errorMsg ? { error: errorMsg.slice(0, 500) } : {}),
+          durationMs: Math.max(0, finishedAt - startedAt),
+          ...(firstTokenAt !== undefined ? { ttftMs: Math.max(0, firstTokenAt - startedAt) } : {}),
+          usage: metrics,
+          cost,
+          quotaAtCall: snapshotQuotaAtCall(this.deps.quotaManager.getSnapshot(subscription.id)),
+        }
+        void this.deps.usageStore.record(record).catch((err) => {
+          this.deps.onLog?.('warn', `Failed to persist usage record: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      }
+
       const apiKey = await this.deps.resolveSecret(subscription.apiKeyRef)
       if (!apiKey) {
+        const msg = `Missing credential "${subscription.apiKeyRef}"`
         this.deps.router.recordFailure(
           subscription.id,
-          `Missing credential "${subscription.apiKeyRef}"`,
+          msg,
           pluginOptions,
           undefined,
           401,
         )
+        emitUsageRecord('error', 401, msg)
         lastError = new LlmError(
           `Missing API key for OpenDesign subscription "${subscription.name}" (ref: ${subscription.apiKeyRef})`,
           'MISSING_CREDENTIAL',
@@ -213,18 +433,36 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       }
 
       const baseUrl = resolveSubscriptionBaseUrl(subscription, pluginOptions)
-      const protocol = resolveProtocolForRequest(subscription, options.model, pluginOptions)
       this.deps.onLog?.(
         'info',
         `Routing model=${options.model} via sub=${subscription.id} (${reason}, protocol=${protocol})`,
       )
 
       let emittedOutput = false
-      let observedUsage: TokenUsage | undefined
       let finishedOk = false
 
+      const mergeUpstreamMeta = (meta: UpstreamCostMeta): void => {
+        if (meta.requestId && !providerRequestId) providerRequestId = meta.requestId
+        if (meta.cost !== undefined || meta.costBreakdown) {
+          upstreamCost = {
+            ...upstreamCost,
+            ...meta,
+            ...(meta.costBreakdown ? { costBreakdown: { ...upstreamCost?.costBreakdown, ...meta.costBreakdown } } : {}),
+          }
+        }
+      }
+
       try {
-        for await (const chunk of this.streamProtocol(protocol, baseUrl, apiKey, options, subscription.id)) {
+        for await (const chunk of this.streamProtocol(
+          protocol,
+          baseUrl,
+          apiKey,
+          options,
+          subscription.id,
+          resolvedImages,
+          mergeUpstreamMeta,
+          mergeUpstreamMeta,
+        )) {
           if (chunk.type === 'usage') {
             observedUsage = chunk.usage
           } else if (chunk.type === 'finish') {
@@ -233,6 +471,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
             }
             finishedOk = true
           } else {
+            if (firstTokenAt === undefined) firstTokenAt = Date.now()
             emittedOutput = true
           }
           yield chunk
@@ -246,6 +485,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
             pluginOptions,
             observedUsage,
           )
+          emitUsageRecord('success')
         }
         return
       } catch (error) {
@@ -253,7 +493,11 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         const retryAfterMs = error instanceof LlmError ? error.failure.providerRetryAfterMs : undefined
         const status = error instanceof LlmError ? error.failure.status : undefined
         const message = error instanceof Error ? error.message : String(error)
+        const isAbort = options.signal?.aborted
+          || (error instanceof LlmError && error.failure.code === 'ABORTED')
+          || (error instanceof DOMException && error.name === 'AbortError')
         this.deps.router.recordFailure(subscription.id, message, pluginOptions, retryAfterMs, status)
+        emitUsageRecord(isAbort ? 'aborted' : 'error', status, message)
 
         // Only failover seamlessly before any content/block chunk has been yielded downstream.
         if (!emittedOutput && isRetryableFailoverError(error) && attempt + 1 < enabledCount) {
@@ -264,6 +508,10 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
           continue
         }
         throw error
+      } finally {
+        if (!recorded && !finishedOk) {
+          emitUsageRecord('aborted', undefined, 'Stream cancelled by caller')
+        }
       }
     }
 

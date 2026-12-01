@@ -6,17 +6,34 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import { OpenDesignSettingsPanel, type PluginConfigDraft } from './OpenDesignSettingsPanel.tsx'
+import { OpenDesignMainPanel, OpenDesignPanelIcon } from './OpenDesignMainPanel.tsx'
 import { en, zh, type OpenDesignLocaleKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     'settings.opendesign': OpenDesignLocaleKey
   }
+  interface SlotMap {
+    'main': {
+      kind: 'keyed'
+      scope: 'root'
+    }
+    'sidebar.panellist': {
+      kind: 'list'
+      scope: 'root'
+      owner: {
+        readonly size?: number
+        readonly selected?: boolean
+      }
+    }
+  }
 }
 
 export const NS = 'settings.opendesign'
 export const SETTINGS_NS = 'opendesign-subscriptions'
 export const PACKAGE_NAME = 'dsh-opendesign-subscription-manager'
+export const PANEL_ID = 'opendesign-subscriptions'
+const SIDEBAR_ORDER = 30
 
 export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.credentials']
 
@@ -67,5 +84,27 @@ export function apply(ctx: ClientContext): void {
       inject: injectProps,
     }, OpenDesignSettingsPanel)),
     'opendesign-subscriptions: settings.section slot',
+  )
+
+  // 3. Register main panel and left sidebar navigation entry
+  ctx.effect(
+    () => ctx.slots.inject('main', () => ctx.slots.register({
+      name: 'main',
+      key: PANEL_ID,
+      locale: NS,
+      inject: injectProps,
+    }, OpenDesignMainPanel)),
+    'opendesign-subscriptions: main slot',
+  )
+
+  ctx.effect(
+    () => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+      name: 'sidebar.panellist',
+      id: PANEL_ID,
+      order: SIDEBAR_ORDER,
+      label: () => t('sidebarLabel'),
+      locale: NS,
+    }, OpenDesignPanelIcon)),
+    'opendesign-subscriptions: sidebar.panellist slot',
   )
 }

@@ -9,7 +9,8 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { ProtocolCallContext } from './openai-completions.ts'
-import { collectSystemText, parseSseStream, throwHttpLlmError } from './sse.ts'
+import { fallbackImagePlaceholder, type ResolvedImageContext } from './images.ts'
+import { collectSystemText, extractUsageCost, parseSseStream, throwHttpLlmError } from './sse.ts'
 
 function resolveAnthropicMessagesUrl(baseUrl: string): string {
   const trimmed = baseUrl.replace(/\/+$/, '')
@@ -17,8 +18,33 @@ function resolveAnthropicMessagesUrl(baseUrl: string): string {
   return `${trimmed}/v1/messages`
 }
 
-function projectAnthropicMessages(options: GenerateOptions): Array<Record<string, unknown>> {
+function projectAnthropicMessages(
+  options: GenerateOptions,
+  resolvedImages?: ResolvedImageContext,
+): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = []
+
+  const appendImageBlocks = (
+    target: Array<Record<string, unknown>>,
+    b: Extract<ContentBlock, { type: 'image' }>,
+  ): void => {
+    if (b.offloaded !== true) {
+      const img = resolvedImages?.images.get(String(b.attachment.attachmentId))
+      if (img) {
+        target.push({ type: 'text', text: img.handleText })
+        target.push({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: img.mediaType,
+            data: img.base64,
+          },
+        })
+        return
+      }
+    }
+    target.push({ type: 'text', text: fallbackImagePlaceholder(b, resolvedImages) })
+  }
 
   for (const msg of options.messages as readonly RequestMessage[]) {
     if (msg.role === 'system') continue
@@ -28,7 +54,7 @@ function projectAnthropicMessages(options: GenerateOptions): Array<Record<string
       for (const b of msg.content) {
         if (b.type === 'text') blocks.push({ type: 'text', text: b.text })
         else if (b.type === 'file') blocks.push({ type: 'text', text: `[file: ${b.attachment.name}]` })
-        else if (b.type === 'image') blocks.push({ type: 'text', text: `[image: ${b.attachment.attachmentId}]` })
+        else if (b.type === 'image') appendImageBlocks(blocks, b)
       }
       if (blocks.length > 0) {
         const prev = out[out.length - 1]
@@ -65,14 +91,26 @@ function projectAnthropicMessages(options: GenerateOptions): Array<Record<string
     }
 
     if (msg.role === 'tool') {
-      const text = msg.content
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
+      const hasImage = msg.content.some(b => b.type === 'image')
+      let toolContent: string | Array<Record<string, unknown>>
+      if (!hasImage) {
+        toolContent = msg.content
+          .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+          .map(b => b.text)
+          .join('\n')
+      } else {
+        const toolBlocks: Array<Record<string, unknown>> = []
+        for (const b of msg.content) {
+          if (b.type === 'text') toolBlocks.push({ type: 'text', text: b.text })
+          else if (b.type === 'file') toolBlocks.push({ type: 'text', text: `[file: ${b.attachment.name}]` })
+          else if (b.type === 'image') appendImageBlocks(toolBlocks, b)
+        }
+        toolContent = toolBlocks
+      }
       const block: Record<string, unknown> = {
         type: 'tool_result',
         tool_use_id: msg.toolCallId,
-        content: text,
+        content: toolContent,
         ...(msg.isError ? { is_error: true } : {}),
       }
       const prev = out[out.length - 1]
@@ -118,7 +156,7 @@ export async function* streamAnthropicMessages(ctx: ProtocolCallContext): AsyncI
   const body: Record<string, unknown> = {
     model: ctx.model,
     max_tokens: maxTokens,
-    messages: projectAnthropicMessages(ctx.options),
+    messages: projectAnthropicMessages(ctx.options, ctx.resolvedImages),
     stream: true,
   }
   if (thinkingBudget !== undefined) {
@@ -180,6 +218,7 @@ export async function* streamAnthropicMessages(ctx: ProtocolCallContext): AsyncI
     const type = typeof parsed.type === 'string' ? parsed.type : ev.event
     if (type === 'message_start') {
       const msg = parsed.message as {
+        id?: string
         usage?: {
           input_tokens?: number
           output_tokens?: number
@@ -192,6 +231,10 @@ export async function* streamAnthropicMessages(ctx: ProtocolCallContext): AsyncI
         outputTokens = msg.usage.output_tokens ?? 0
         cacheReadTokens = msg.usage.cache_read_input_tokens ?? 0
         cacheWriteTokens = msg.usage.cache_creation_input_tokens ?? 0
+        const costMeta = extractUsageCost(msg.usage, typeof msg.id === 'string' ? msg.id : undefined)
+        if (costMeta) ctx.onCost?.(costMeta)
+      } else if (typeof msg?.id === 'string' && msg.id) {
+        ctx.onCost?.({ requestId: msg.id })
       }
     } else if (type === 'content_block_start') {
       const index = typeof parsed.index === 'number' ? parsed.index : 0
@@ -255,6 +298,8 @@ export async function* streamAnthropicMessages(ctx: ProtocolCallContext): AsyncI
       if (u?.input_tokens !== undefined) inputTokens = u.input_tokens
       if (u?.cache_read_input_tokens !== undefined) cacheReadTokens = u.cache_read_input_tokens
       if (u?.cache_creation_input_tokens !== undefined) cacheWriteTokens = u.cache_creation_input_tokens
+      const costMeta = extractUsageCost(u)
+      if (costMeta) ctx.onCost?.(costMeta)
     } else if (type === 'error') {
       const errObj = parsed.error as { message?: string } | undefined
       throw new LlmError(errObj?.message ?? 'Anthropic stream error', 'PROVIDER_ERROR' as never)
