@@ -13,6 +13,13 @@ import type { AttachmentStoreLike } from './protocols/images.ts'
 import { UsageStore } from './usage-store.ts'
 
 export { Config, DEFAULT_OPENDESIGN_MODELS } from './config.ts'
+export {
+  CONFIG_EXPORT_FORMAT,
+  CONFIG_EXPORT_VERSION,
+  buildConfigExportBundle,
+  parseConfigImportBundle,
+} from './config-transfer.ts'
+export type { ExportedConfigBundle, ParsedConfigImport } from './config-transfer.ts'
 export type {
   ModelConfigEntry,
   ModelPricing,

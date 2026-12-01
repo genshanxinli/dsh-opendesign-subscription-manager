@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import { normalizeBaseUrl, resolveSubscriptionBaseUrl, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
+import { buildConfigExportBundle, parseConfigImportBundle } from './config-transfer.ts'
 import { QuotaManager, type QuotaSnapshot } from './quota.ts'
 import { discoverWorkspaces, parseQuotaImportInput } from './quota-import.ts'
 import type { SubscriptionRouter } from './router.ts'
@@ -509,6 +510,54 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
         }
         const result = await deps.usageStore.syncAllBilling(options, deps.resolveSecret)
         return jsonResponse(200, { ok: true, ...result })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.config.export',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: wrap(async () => {
+        const bundle = await buildConfigExportBundle(deps.getOptions(), deps.resolveSecret)
+        const dateTag = new Date().toISOString().slice(0, 10)
+        return new Response(JSON.stringify(bundle, null, 2), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'content-disposition': `attachment; filename="opendesign-config-${dateTag}.json"`,
+            'cache-control': 'no-store',
+          },
+        })
+      }),
+    }),
+
+    connection.fetch.register({
+      path: '/api/opendesign.config.import',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: wrap(async (request) => {
+        const body = await readJsonBody(request)
+        let parsed
+        try {
+          parsed = parseConfigImportBundle(body, deps.getOptions())
+        } catch (error) {
+          return jsonResponse(400, {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+
+        const credentialEntries = Object.entries(parsed.credentials)
+        for (const [ref, value] of credentialEntries) {
+          await deps.setSecret(ref, value)
+        }
+        deps.adapter.invalidateModelCache()
+        return jsonResponse(200, {
+          ok: true,
+          config: parsed.config,
+          subscriptionCount: parsed.config.subscriptions.length,
+          credentialCount: credentialEntries.length,
+        })
       }),
     }),
   ]

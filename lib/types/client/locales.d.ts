@@ -122,6 +122,14 @@ export declare const zh: {
     readonly usageCallQuota: "调用时订阅额度";
     readonly usageUnassignedBadge: "辅助/无会话";
     readonly usageFailoverBadge: "故障转移";
+    readonly exportConfig: "导出配置";
+    readonly exportingConfig: "导出中…";
+    readonly exportConfigSuccess: "配置文件已导出（含 {count} 个订阅）。";
+    readonly exportConfigFailed: "导出配置失败";
+    readonly importConfig: "导入配置";
+    readonly importingConfig: "导入中…";
+    readonly importConfigSuccess: "配置已导入并生效（{subs} 个订阅，{creds} 个凭证）。";
+    readonly importConfigFailed: "导入配置失败";
 };
 export declare const en: Record<keyof typeof zh, string>;
 export type OpenDesignLocaleKey = keyof typeof zh;

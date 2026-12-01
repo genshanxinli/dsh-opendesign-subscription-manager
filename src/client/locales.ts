@@ -122,6 +122,14 @@ export const zh = {
   usageCallQuota: '调用时订阅额度',
   usageUnassignedBadge: '辅助/无会话',
   usageFailoverBadge: '故障转移',
+  exportConfig: '导出配置',
+  exportingConfig: '导出中…',
+  exportConfigSuccess: '配置文件已导出（含 {count} 个订阅）。',
+  exportConfigFailed: '导出配置失败',
+  importConfig: '导入配置',
+  importingConfig: '导入中…',
+  importConfigSuccess: '配置已导入并生效（{subs} 个订阅，{creds} 个凭证）。',
+  importConfigFailed: '导入配置失败',
 } as const
 
 export const en: Record<keyof typeof zh, string> = {
@@ -248,6 +256,14 @@ export const en: Record<keyof typeof zh, string> = {
   usageCallQuota: 'Quota at Call',
   usageUnassignedBadge: 'Aux / Unassigned',
   usageFailoverBadge: 'Failover',
+  exportConfig: 'Export Config',
+  exportingConfig: 'Exporting…',
+  exportConfigSuccess: 'Config exported ({count} subscription(s)).',
+  exportConfigFailed: 'Export failed',
+  importConfig: 'Import Config',
+  importingConfig: 'Importing…',
+  importConfigSuccess: 'Config imported and applied ({subs} subscription(s), {creds} credential(s)).',
+  importConfigFailed: 'Import failed',
 }
 
 export type OpenDesignLocaleKey = keyof typeof zh

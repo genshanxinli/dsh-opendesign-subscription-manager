@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { OpenDesignLocaleKey } from './locales.ts'
 import { OpenDesignUsageTab } from './OpenDesignUsageTab.tsx'
@@ -225,6 +225,9 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
   const [importingId, setImportingId] = useState<string | null>(null)
   const [discoveredWs, setDiscoveredWs] = useState<Record<string, Array<{ id: string; name?: string }>>>({})
   const [activeTab, setActiveTab] = useState<'subscriptions' | 'usage'>('subscriptions')
+  const [exporting, setExporting] = useState(false)
+  const [importingConfig, setImportingConfig] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     if (!form) return
@@ -532,6 +535,181 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
     }
   }
 
+  const handleExportConfig = async () => {
+    if (exporting) return
+    setExporting(true)
+    setNotice(null)
+    try {
+      const res = await fetchJson<{
+        format: string
+        version: number
+        exportedAt: string
+        config: PluginConfigDraft & { defaultModels?: unknown[] }
+        credentials: Record<string, string>
+        error?: string
+      }>('api/opendesign.config.export', { cache: 'no-store' })
+
+      if (!res.ok || !res.data?.config) {
+        throw new Error(res.data?.error ?? (res.text ? `HTTP ${res.status}: ${res.text}` : `HTTP ${res.status}`))
+      }
+
+      const bundle = res.data
+      if (dirty || hasUnsavedSecrets) {
+        const prevSubsById = new Map((bundle.config.subscriptions ?? []).map(s => [s.id, s]))
+        const credentials = { ...(bundle.credentials ?? {}) }
+        const mergedSubs = draft.subscriptions.map((sub) => {
+          const inputs = secretInputs[sub.id]
+          const tokenRef = sub.sessionTokenRef?.trim() || (inputs?.sessionToken?.trim() ? `${sub.apiKeyRef}_SESSION` : undefined)
+          if (inputs?.apiKey?.trim() && sub.apiKeyRef.trim()) {
+            credentials[sub.apiKeyRef.trim()] = inputs.apiKey.trim()
+          }
+          if (inputs?.sessionToken?.trim() && tokenRef) {
+            credentials[tokenRef] = inputs.sessionToken.trim()
+          }
+          const prev = prevSubsById.get(sub.id) as (SubscriptionConfigDraft & { models?: unknown[] }) | undefined
+          return {
+            ...(prev?.models ? { models: prev.models } : {}),
+            id: sub.id,
+            name: sub.name.trim() || sub.id,
+            enabled: sub.enabled,
+            apiKeyRef: sub.apiKeyRef.trim(),
+            weight: Number.isFinite(sub.weight) ? Math.max(0, sub.weight) : 100,
+            ...(sub.baseUrl?.trim() ? { baseUrl: sub.baseUrl.trim() } : {}),
+            ...(sub.protocol ? { protocol: sub.protocol } : {}),
+            ...(sub.workspaceId?.trim() ? { workspaceId: sub.workspaceId.trim() } : {}),
+            ...(tokenRef ? { sessionTokenRef: tokenRef } : {}),
+            ...(sub.quotaUrl?.trim() ? { quotaUrl: sub.quotaUrl.trim() } : {}),
+            ...(sub.quotaAuthHeader?.trim() ? { quotaAuthHeader: sub.quotaAuthHeader.trim() } : {}),
+          }
+        })
+        bundle.config = {
+          ...bundle.config,
+          providerName: draft.providerName.trim() || 'OpenDesign',
+          defaultBaseUrl: draft.defaultBaseUrl.trim() || DEFAULT_CONFIG.defaultBaseUrl,
+          defaultProtocol: draft.defaultProtocol,
+          quotaApiBaseUrl: draft.quotaApiBaseUrl.trim() || DEFAULT_CONFIG.quotaApiBaseUrl,
+          cacheTtlMs: Math.max(5000, draft.cacheTtlMs),
+          cooldownBaseMs: Math.max(1000, draft.cooldownBaseMs),
+          cooldownMaxMs: Math.max(5000, draft.cooldownMaxMs),
+          quotaPollIntervalMs: Math.max(10_000, draft.quotaPollIntervalMs),
+          usageTrackingEnabled: draft.usageTrackingEnabled,
+          usageLogDir: draft.usageLogDir.trim(),
+          usageRetentionDays: Math.max(0, draft.usageRetentionDays),
+          usageMaxRecords: Math.max(100, draft.usageMaxRecords),
+          subscriptions: mergedSubs,
+        }
+        bundle.credentials = credentials
+      }
+
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const dateTag = new Date().toISOString().slice(0, 10)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `opendesign-config-${dateTag}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      setNotice({
+        kind: 'ok',
+        text: t('exportConfigSuccess', { count: bundle.config.subscriptions.length }),
+      })
+    } catch (error) {
+      setNotice({
+        kind: 'err',
+        text: `${t('exportConfigFailed')}: ${error instanceof Error ? error.message : String(error)}`,
+      })
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const handleImportConfigFile = async (file: File) => {
+    if (importingConfig) return
+    setImportingConfig(true)
+    setNotice(null)
+    try {
+      const rawText = await file.text()
+      let parsedJson: unknown
+      try {
+        parsedJson = JSON.parse(rawText)
+      } catch {
+        throw new Error('Invalid JSON file')
+      }
+
+      const res = await fetchJson<{
+        ok?: boolean
+        error?: string
+        config?: PluginConfigDraft & { defaultModels?: unknown[] }
+        subscriptionCount?: number
+        credentialCount?: number
+      }>('api/opendesign.config.import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(parsedJson),
+      })
+
+      if (!res.ok || !res.data?.ok || !res.data.config) {
+        throw new Error(res.data?.error ?? (res.text ? `HTTP ${res.status}: ${res.text}` : `HTTP ${res.status}`))
+      }
+
+      const imported = res.data.config
+      if (form) {
+        const ops: Array<{ op: 'set'; path: string[]; value: unknown }> = [
+          { op: 'set', path: ['providerName'], value: imported.providerName },
+          { op: 'set', path: ['defaultBaseUrl'], value: imported.defaultBaseUrl },
+          { op: 'set', path: ['defaultProtocol'], value: imported.defaultProtocol },
+          { op: 'set', path: ['quotaApiBaseUrl'], value: imported.quotaApiBaseUrl },
+          { op: 'set', path: ['cacheTtlMs'], value: imported.cacheTtlMs },
+          { op: 'set', path: ['cooldownBaseMs'], value: imported.cooldownBaseMs },
+          { op: 'set', path: ['cooldownMaxMs'], value: imported.cooldownMaxMs },
+          { op: 'set', path: ['quotaPollIntervalMs'], value: imported.quotaPollIntervalMs },
+          { op: 'set', path: ['usageTrackingEnabled'], value: imported.usageTrackingEnabled },
+          { op: 'set', path: ['usageLogDir'], value: imported.usageLogDir },
+          { op: 'set', path: ['usageRetentionDays'], value: imported.usageRetentionDays },
+          { op: 'set', path: ['usageMaxRecords'], value: imported.usageMaxRecords },
+          { op: 'set', path: ['subscriptions'], value: imported.subscriptions },
+        ]
+        if (Array.isArray(imported.defaultModels)) {
+          ops.push({ op: 'set', path: ['defaultModels'], value: imported.defaultModels })
+        }
+        const ok = await form.mutate(ops as Parameters<typeof form.mutate>[0], snapshot?.revision)
+        if (!ok) {
+          throw new Error('Failed to persist imported settings to host')
+        }
+      }
+
+      setDraft({
+        ...DEFAULT_CONFIG,
+        ...imported,
+        subscriptions: (imported.subscriptions ?? []).map(s => ({ ...s })),
+      })
+      setSecretInputs({})
+      setDirty(false)
+
+      await fetchJson('api/opendesign.refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      }).catch(() => undefined)
+      await loadStatus()
+
+      setNotice({
+        kind: 'ok',
+        text: t('importConfigSuccess', {
+          subs: res.data.subscriptionCount ?? imported.subscriptions.length,
+          creds: res.data.credentialCount ?? 0,
+        }),
+      })
+    } catch (error) {
+      setNotice({
+        kind: 'err',
+        text: `${t('importConfigFailed')}: ${error instanceof Error ? error.message : String(error)}`,
+      })
+    } finally {
+      setImportingConfig(false)
+    }
+  }
+
   const totalEffectiveWeight = (status?.subscriptions ?? []).reduce((sum, s) => sum + s.effectiveWeight, 0)
   const hasUnsavedSecrets = Object.values(secretInputs).some(v => Boolean(v.apiKey?.trim() || v.sessionToken?.trim()))
 
@@ -547,7 +725,34 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           <p style={{ margin: '4px 0 0', opacity: 0.75, fontSize: '12px' }}>{t('summary')}</p>
         </div>
         {activeTab === 'subscriptions' && (
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                e.target.value = ''
+                if (file) void handleImportConfigFile(file)
+              }}
+            />
+            <button
+              type="button"
+              style={btnStyle}
+              onClick={handleExportConfig}
+              disabled={exporting || importingConfig}
+            >
+              {exporting ? t('exportingConfig') : t('exportConfig')}
+            </button>
+            <button
+              type="button"
+              style={btnStyle}
+              onClick={() => fileInputRef.current?.click()}
+              disabled={exporting || importingConfig}
+            >
+              {importingConfig ? t('importingConfig') : t('importConfig')}
+            </button>
             <button type="button" style={btnStyle} onClick={handleRefreshAll} disabled={refreshing}>
               {refreshing ? t('refreshing') : t('refreshAll')}
             </button>
