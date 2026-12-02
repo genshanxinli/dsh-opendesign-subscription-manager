@@ -4,12 +4,14 @@ import type { AttachmentStoreLike } from './protocols/images.ts';
 import type { QuotaManager, ResolveSecret } from './quota.ts';
 import type { SubscriptionRouter } from './router.ts';
 import { type UsageStore } from './usage-store.ts';
+import type { SessionContextMetadata } from './session-meta.ts';
 export interface OpenDesignAdapterDeps {
     getOptions: () => PluginOptions;
     resolveSecret: ResolveSecret;
     quotaManager: QuotaManager;
     router: SubscriptionRouter;
     usageStore?: UsageStore;
+    resolveSessionContext?: (sessionId: string) => SessionContextMetadata | undefined;
     getAttachments?: () => AttachmentStoreLike | undefined;
     mapHostPath?: (hostPath: string) => string | undefined;
     fetchImpl?: typeof fetch;

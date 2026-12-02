@@ -434,7 +434,7 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
       fetch: wrap(async (request) => {
         if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
         const filter = parseUsageQueryFilter(request)
-        return jsonResponse(200, deps.usageStore.query(filter))
+        return jsonResponse(200, await deps.usageStore.queryAsync(filter))
       }),
     }),
 
@@ -446,11 +446,29 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
         if (!deps.usageStore) return jsonResponse(503, { error: 'Usage store not initialized' })
         const url = new URL(request.url, 'http://localhost')
         const sessionGroup = optionalNonEmptyString(url.searchParams.get('sessionGroup'))
-        if (!sessionGroup) return jsonResponse(400, { error: 'sessionGroup is required' })
+        const sessionId = optionalNonEmptyString(url.searchParams.get('sessionId'))
+        const target = sessionGroup ?? sessionId
+        if (!target) return jsonResponse(400, { error: 'sessionGroup or sessionId is required' })
+        const includeChildrenRaw = url.searchParams.get('includeChildren')
+        const includeChildren = includeChildrenRaw === 'true' || includeChildrenRaw === '1'
+          ? true
+          : includeChildrenRaw === 'false' || includeChildrenRaw === '0'
+            ? false
+            : undefined
         const filter = parseUsageQueryFilter(request)
         return jsonResponse(200, {
-          sessionGroup,
-          records: deps.usageStore.getSessionRecords(sessionGroup, { from: filter.from, to: filter.to }),
+          sessionGroup: target,
+          ...(sessionId ? { sessionId } : {}),
+          records: await deps.usageStore.getSessionRecordsAsync(target, {
+            from: filter.from,
+            to: filter.to,
+            subscriptionId: filter.subscriptionId,
+            model: filter.model,
+            status: filter.status,
+            search: filter.search,
+            ...(sessionId ? { sessionId } : {}),
+            ...(includeChildren !== undefined ? { includeChildren } : {}),
+          }),
         })
       }),
     }),
@@ -464,7 +482,7 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
         const url = new URL(request.url, 'http://localhost')
         const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json'
         const filter = parseUsageQueryFilter(request)
-        const content = deps.usageStore.exportRecords(format, filter)
+        const content = await deps.usageStore.exportRecordsAsync(format, filter)
         const dateTag = new Date().toISOString().slice(0, 10)
         return new Response(content, {
           status: 200,

@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import { OpenDesignSettingsPanel, type PluginConfigDraft } from './OpenDesignSettingsPanel.tsx'
+import { OpenDesignSettingsPanel, type PluginConfigDraft, type SessionOpenTarget } from './OpenDesignSettingsPanel.tsx'
 import { OpenDesignMainPanel, OpenDesignPanelIcon } from './OpenDesignMainPanel.tsx'
 import { en, zh, type OpenDesignLocaleKey } from './locales.ts'
 
@@ -56,10 +56,20 @@ export function apply(ctx: ClientContext): void {
     return response.ok ? undefined : response.error.message
   }
 
+  const getUiWorkspace = () =>
+    (ctx as unknown as {
+      get(name: 'uiWorkspace'): { openSession?(target: SessionOpenTarget): void } | undefined
+    }).get('uiWorkspace')
+
+  const openSession = (target: SessionOpenTarget): void => {
+    getUiWorkspace()?.openSession?.(target)
+  }
+
   const injectProps = () => ({
     form,
     storeCredential,
     removeCredential,
+    ...(getUiWorkspace()?.openSession ? { onOpenSession: openSession } : {}),
   })
 
   // 1. Register on Plugins -> Installed -> OpenDesign bundle detail page

@@ -2,6 +2,7 @@ import type { ModelPricing, PluginOptions, ProtocolKind, SubscriptionConfigEntry
 import type { QuotaSnapshot, QuotaStatus, ResolveSecret } from './quota.ts';
 import type { SelectionReason } from './router.ts';
 import type { UpstreamCostMeta } from './protocols/sse.ts';
+import type { SessionContextMetadata } from './session-meta.ts';
 export type CostSource = 'reconciled' | 'actual' | 'estimated' | 'unknown';
 export type UsageStatus = 'success' | 'error' | 'aborted';
 export interface CostBreakdown {
@@ -44,6 +45,16 @@ export interface UsageRecord {
     readonly sessionId?: string;
     readonly sessionGroup: string;
     readonly isUnassignedSession: boolean;
+    readonly parentSessionId?: string;
+    readonly rootSessionId?: string;
+    readonly sessionOrigin?: string;
+    readonly delegationDepth?: number;
+    readonly subagentName?: string;
+    readonly subagentLabel?: string;
+    readonly subagentMode?: string;
+    readonly sessionTitle?: string;
+    readonly workspaceId?: string;
+    readonly workspaceTitle?: string;
     readonly purpose?: string;
     readonly providerRequestId?: string;
     readonly subscriptionId: string;
@@ -79,11 +90,7 @@ export interface RemoteBillingUsageEntry {
     readonly usageType?: string;
     readonly unitPrices?: ModelPricing;
 }
-export interface SessionUsageSummary {
-    readonly sessionGroup: string;
-    readonly sessionId?: string;
-    readonly isUnassignedSession: boolean;
-    readonly purpose?: string;
+export interface SessionUsageNodeMetrics {
     readonly firstSeenAt: number;
     readonly lastSeenAt: number;
     readonly requests: number;
@@ -106,6 +113,31 @@ export interface SessionUsageSummary {
     readonly actualCost: number;
     readonly estimatedCost: number;
     readonly currency: string;
+}
+export interface SubagentUsageSummary extends SessionUsageNodeMetrics {
+    readonly sessionId: string;
+    readonly sessionGroup: string;
+    readonly parentSessionId?: string;
+    readonly rootSessionId?: string;
+    readonly delegationDepth?: number;
+    readonly subagentName?: string;
+    readonly subagentLabel?: string;
+    readonly subagentMode?: string;
+    readonly sessionTitle?: string;
+    readonly canOpen: boolean;
+}
+export interface SessionUsageSummary extends SessionUsageNodeMetrics {
+    readonly sessionGroup: string;
+    readonly sessionId?: string;
+    readonly rootSessionId?: string;
+    readonly isUnassignedSession: boolean;
+    readonly purpose?: string;
+    readonly sessionTitle?: string;
+    readonly workspaceId?: string;
+    readonly workspaceTitle?: string;
+    readonly canOpen: boolean;
+    readonly own: SessionUsageNodeMetrics;
+    readonly children: readonly SubagentUsageSummary[];
 }
 export interface SubscriptionUsageSummary {
     readonly subscriptionId: string;
@@ -201,6 +233,12 @@ export interface UsageStoreOptions {
     logFilePath?: string;
     now?: () => number;
     onLog?: (level: 'info' | 'warn', message: string) => void;
+    resolveSessionMetadata?: (sessionId: string) => Promise<SessionContextMetadata | undefined> | SessionContextMetadata | undefined;
+    resolveSessionMetadataSync?: (sessionId: string) => SessionContextMetadata | undefined;
+}
+export interface SessionRecordsQueryOptions extends Pick<UsageQueryFilter, 'from' | 'to' | 'subscriptionId' | 'model' | 'status' | 'search'> {
+    readonly sessionId?: string;
+    readonly includeChildren?: boolean;
 }
 export declare function calculateCost(usage: Pick<UsageTokenMetrics, 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'outputTokens'>, pricing?: ModelPricing, upstream?: UpstreamCostMeta): CostBreakdown;
 export declare function parseRemoteBillingUsagePayload(payload: unknown): {
@@ -218,10 +256,16 @@ export declare class UsageStore {
     private readonly explicitLogFilePath?;
     private readonly now;
     private readonly onLog?;
+    private readonly resolveSessionMetadataFn?;
+    private readonly resolveSessionMetadataSyncFn?;
     private records;
     private readonly learnedPricing;
+    private readonly sessionMetaCache;
     private writeQueue;
     constructor(options: UsageStoreOptions);
+    invalidateSessionMetadata(sessionId?: string): void;
+    private getMetaSync;
+    resolveMetadataForRecords(records?: readonly UsageRecord[]): Promise<void>;
     resolveLogFilePath(): string;
     getLearnedPricing(modelId: string): ModelPricing | undefined;
     learnPricing(modelId: string, pricing: ModelPricing): boolean;
@@ -241,9 +285,15 @@ export declare class UsageStore {
         error?: string;
     }>;
     syncAllBilling(options: PluginOptions, resolveSecret: ResolveSecret, fetchImpl?: typeof fetch, limit?: number, signal?: AbortSignal): Promise<BillingSyncResult>;
+    private enrichRecord;
+    private isSubagentRecord;
+    private resolveRootGroup;
     private filterRecords;
+    queryAsync(filter?: UsageQueryFilter): Promise<UsageOverviewPayload>;
     query(filter?: UsageQueryFilter): UsageOverviewPayload;
-    getSessionRecords(sessionGroup: string, filter?: Pick<UsageQueryFilter, 'from' | 'to'>): UsageRecord[];
+    getSessionRecordsAsync(sessionGroupOrId: string, options?: SessionRecordsQueryOptions): Promise<UsageRecord[]>;
+    getSessionRecords(sessionGroupOrId: string, options?: SessionRecordsQueryOptions): UsageRecord[];
+    exportRecordsAsync(format: 'json' | 'csv', filter?: UsageQueryFilter): Promise<string>;
     exportRecords(format: 'json' | 'csv', filter?: UsageQueryFilter): string;
     clear(filter?: {
         before?: number;

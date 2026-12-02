@@ -98,7 +98,7 @@ export declare const zh: {
     readonly usageStatusSuccess: "成功";
     readonly usageStatusError: "失败";
     readonly usageStatusAborted: "中止";
-    readonly usageSearchPlaceholder: "搜索会话 ID / 模型 / 订阅…";
+    readonly usageSearchPlaceholder: "搜索标题 / 工作区 / 子智能体 / 会话 ID / 模型 / 订阅…";
     readonly usageIncludeUnassigned: "显示无会话辅助调用";
     readonly usageRefresh: "刷新";
     readonly usageSyncBilling: "同步官方账单";
@@ -127,6 +127,11 @@ export declare const zh: {
     readonly usageCallQuota: "调用时订阅额度";
     readonly usageUnassignedBadge: "辅助/无会话";
     readonly usageFailoverBadge: "故障转移";
+    readonly usageOpenSession: "打开会话";
+    readonly usageSessionUnavailable: "会话不可打开（已归档或已删除）";
+    readonly usageSubagentsBadge: "+{count} 个子智能体";
+    readonly usageMainConversation: "主对话 (Main)";
+    readonly usageSubagentFallback: "子智能体";
     readonly exportConfig: "导出配置";
     readonly exportingConfig: "导出中…";
     readonly exportConfigSuccess: "配置文件已导出（含 {count} 个订阅）。";

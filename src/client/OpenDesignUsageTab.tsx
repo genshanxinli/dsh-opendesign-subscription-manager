@@ -1,12 +1,29 @@
 import { Fragment, useCallback, useEffect, useState, type CSSProperties } from 'react'
 import type { OpenDesignLocaleKey } from './locales.ts'
 
+export type SessionOpenTarget =
+  | string
+  | {
+      readonly parentSessionId: string
+      readonly childSessionId: string
+      readonly mode: 'one-shot' | 'continuable' | 'unknown'
+    }
+
 interface UsageRecordView {
   id: string
   timestamp: number
   sessionId?: string
   sessionGroup: string
   isUnassignedSession: boolean
+  parentSessionId?: string
+  rootSessionId?: string
+  sessionOrigin?: string
+  delegationDepth?: number
+  subagentName?: string
+  subagentLabel?: string
+  sessionTitle?: string
+  workspaceId?: string
+  workspaceTitle?: string
   purpose?: string
   subscriptionId: string
   subscriptionName: string
@@ -49,11 +66,7 @@ interface UsageRecordView {
   }
 }
 
-interface SessionSummaryView {
-  sessionGroup: string
-  sessionId?: string
-  isUnassignedSession: boolean
-  purpose?: string
+interface UsageNodeMetricsView {
   firstSeenAt: number
   lastSeenAt: number
   requests: number
@@ -73,6 +86,33 @@ interface SessionSummaryView {
   walletChargedUsd: number
   planContributionUsd: number
   currency: string
+}
+
+interface SubagentSummaryView extends UsageNodeMetricsView {
+  sessionId: string
+  sessionGroup: string
+  parentSessionId?: string
+  rootSessionId?: string
+  delegationDepth?: number
+  subagentName?: string
+  subagentLabel?: string
+  subagentMode?: string
+  sessionTitle?: string
+  canOpen: boolean
+}
+
+interface SessionSummaryView extends UsageNodeMetricsView {
+  sessionGroup: string
+  sessionId?: string
+  rootSessionId?: string
+  isUnassignedSession: boolean
+  purpose?: string
+  sessionTitle?: string
+  workspaceId?: string
+  workspaceTitle?: string
+  canOpen?: boolean
+  own?: UsageNodeMetricsView
+  children?: SubagentSummaryView[]
 }
 
 interface SubscriptionSummaryView {
@@ -149,6 +189,7 @@ export interface OpenDesignUsageTabProps {
   readonly t: (key: OpenDesignLocaleKey, params?: Record<string, unknown>) => string
   readonly subscriptions: ReadonlyArray<{ id: string; name: string }>
   readonly models: ReadonlyArray<{ id: string; name: string }>
+  readonly onOpenSession?: (target: SessionOpenTarget) => void
 }
 
 const cardStyle: CSSProperties = {
@@ -218,6 +259,35 @@ function fmtPct(ratio: number): string {
   return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`
 }
 
+function shortSessionId(id?: string): string {
+  if (!id) return ''
+  if (id.length <= 22) return id
+  return `${id.slice(0, 14)}…${id.slice(-6)}`
+}
+
+const badgeStyle: CSSProperties = {
+  display: 'inline-block',
+  padding: '1px 6px',
+  borderRadius: '4px',
+  fontSize: '10px',
+  fontWeight: 500,
+  border: '1px solid var(--dsw-color-border-primary, rgba(128, 128, 128, 0.3))',
+  background: 'var(--dsw-color-bg-tertiary, rgba(128, 128, 128, 0.1))',
+  whiteSpace: 'nowrap',
+}
+
+const jumpBtnStyle: CSSProperties = {
+  padding: '1px 7px',
+  borderRadius: '4px',
+  border: '1px solid var(--dsw-color-border-primary, rgba(128, 128, 128, 0.35))',
+  background: 'transparent',
+  color: 'inherit',
+  cursor: 'pointer',
+  fontSize: '10px',
+  fontWeight: 500,
+  whiteSpace: 'nowrap',
+}
+
 function buildFilterParams(args: {
   range: '24h' | '7d' | '30d' | 'all'
   subscriptionId: string
@@ -240,7 +310,7 @@ function buildFilterParams(args: {
 }
 
 export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
-  const { t, subscriptions, models } = props
+  const { t, subscriptions, models, onOpenSession } = props
 
   const [range, setRange] = useState<'24h' | '7d' | '30d' | 'all'>('7d')
   const [subscriptionId, setSubscriptionId] = useState('')
@@ -257,6 +327,7 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
   const [confirmClear, setConfirmClear] = useState(false)
 
   const [expandedSession, setExpandedSession] = useState<string | null>(null)
+  const [expandedNode, setExpandedNode] = useState<string | null>(null)
   const [sessionRecords, setSessionRecords] = useState<Record<string, UsageRecordView[]>>({})
   const [loadingSession, setLoadingSession] = useState<string | null>(null)
 
@@ -275,6 +346,7 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
       if (res.ok) {
         const data = await res.json() as UsageOverviewView
         setOverview(data)
+        setSessionRecords({})
       }
     } catch {
       // ignore transient errors
@@ -336,19 +408,15 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
     })
     if (res.ok) {
       setExpandedSession(null)
+      setExpandedNode(null)
       setSessionRecords({})
       await loadUsage()
     }
   }
 
-  const toggleSession = async (sessionGroup: string) => {
-    if (expandedSession === sessionGroup) {
-      setExpandedSession(null)
-      return
-    }
-    setExpandedSession(sessionGroup)
-    if (sessionRecords[sessionGroup]) return
-    setLoadingSession(sessionGroup)
+  const fetchNodeRecords = async (cacheKey: string, query: { sessionGroup?: string; sessionId?: string; includeChildren?: boolean }) => {
+    if (sessionRecords[cacheKey]) return
+    setLoadingSession(cacheKey)
     try {
       const sp = buildFilterParams({
         range,
@@ -358,15 +426,43 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
         search,
         includeUnassigned: true,
       })
-      sp.set('sessionGroup', sessionGroup)
+      if (query.sessionGroup) sp.set('sessionGroup', query.sessionGroup)
+      if (query.sessionId) sp.set('sessionId', query.sessionId)
+      if (query.includeChildren !== undefined) sp.set('includeChildren', String(query.includeChildren))
       const res = await fetch(`api/opendesign.usage.session?${sp.toString()}`, { cache: 'no-store' })
       if (res.ok) {
         const data = await res.json() as { records?: UsageRecordView[] }
-        setSessionRecords(prev => ({ ...prev, [sessionGroup]: data.records ?? [] }))
+        setSessionRecords(prev => ({ ...prev, [cacheKey]: data.records ?? [] }))
       }
     } finally {
       setLoadingSession(null)
     }
+  }
+
+  const toggleSession = async (s: SessionSummaryView) => {
+    if (expandedSession === s.sessionGroup) {
+      setExpandedSession(null)
+      setExpandedNode(null)
+      return
+    }
+    setExpandedSession(s.sessionGroup)
+    setExpandedNode(null)
+    const hasChildren = (s.children?.length ?? 0) > 0
+    if (hasChildren) return
+    const cacheKey = `group:${s.sessionGroup}`
+    await fetchNodeRecords(cacheKey, {
+      sessionGroup: s.sessionGroup,
+      includeChildren: false,
+    })
+  }
+
+  const toggleChildNode = async (cacheKey: string, query: { sessionGroup?: string; sessionId?: string }) => {
+    if (expandedNode === cacheKey) {
+      setExpandedNode(null)
+      return
+    }
+    setExpandedNode(cacheKey)
+    await fetchNodeRecords(cacheKey, query)
   }
 
   const triggerExport = (format: 'json' | 'csv') => {
@@ -393,6 +489,85 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
     if (source === 'actual') return t('usageActualLabel')
     if (source === 'estimated') return t('usageEstimatedLabel')
     return t('usageUnknownLabel')
+  }
+
+  const renderCallDetailsTable = (cacheKey: string) => {
+    if (loadingSession === cacheKey) {
+      return <div style={{ fontSize: '12px', opacity: 0.7 }}>Loading…</div>
+    }
+    const calls = sessionRecords[cacheKey]
+    if (!calls || calls.length === 0) {
+      return <div style={{ fontSize: '12px', opacity: 0.7 }}>{t('usageEmpty')}</div>
+    }
+    return (
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <thead>
+          <tr>
+            <th style={thStyle}>{t('usageCallTime')}</th>
+            <th style={thStyle}>{t('usageCallModel')}</th>
+            <th style={thStyle}>{t('usageCallSub')}</th>
+            <th style={thStyle}>{t('usageCallStatus')}</th>
+            <th style={thStyle}>{t('usageCallTokens')}</th>
+            <th style={thStyle}>{t('usageCallCost')}</th>
+            <th style={thStyle}>{t('usageCallQuota')}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {calls.map((c) => (
+            <tr key={c.id}>
+              <td style={tdStyle}>{fmtTime(c.timestamp)}</td>
+              <td style={tdStyle}>
+                <div>{c.model}</div>
+                <div style={{ fontSize: '10px', opacity: 0.7 }}>
+                  {c.reasoningEffort ?? 'default'} · {c.protocol}
+                </div>
+              </td>
+              <td style={tdStyle}>
+                <div>{c.subscriptionName}</div>
+                <div style={{ fontSize: '10px', opacity: 0.7 }}>
+                  {c.routingReason}{c.isFailover ? ` · ${t('usageFailoverBadge')} #${c.attempt}` : ''}
+                </div>
+              </td>
+              <td style={tdStyle}>
+                <div style={{ color: c.status === 'success' ? '#22c55e' : '#ef4444' }}>
+                  {c.status}{c.httpStatus ? ` (${c.httpStatus})` : ''}
+                </div>
+                <div style={{ fontSize: '10px', opacity: 0.7 }}>
+                  {c.durationMs}ms{c.ttftMs !== undefined ? ` / TTFT ${c.ttftMs}ms` : ''}
+                </div>
+                {c.error && (
+                  <div style={{ fontSize: '10px', color: '#ef4444', maxWidth: '220px', wordBreak: 'break-word' }}>
+                    {c.error}
+                  </div>
+                )}
+              </td>
+              <td style={tdStyle}>
+                <div>in {fmtNum(c.usage.inputTokens)} · read {fmtNum(c.usage.cacheReadTokens)}</div>
+                <div style={{ fontSize: '10px', opacity: 0.75 }}>
+                  write {fmtNum(c.usage.cacheWriteTokens)} · out {fmtNum(c.usage.outputTokens)}
+                  {c.usage.reasoningTokens > 0 ? ` · reason ${fmtNum(c.usage.reasoningTokens)}` : ''}
+                </div>
+              </td>
+              <td style={tdStyle}>
+                <div>{fmtUsd(c.cost.total)} <span style={{ fontSize: '10px', opacity: 0.7 }}>({costBadgeLabel(c.cost.source)})</span></div>
+                {c.cost.planContributionUsd !== undefined && (
+                  <div style={{ fontSize: '10px', opacity: 0.75 }}>
+                    {c.cost.usageType ?? 'plan'}: {fmtUsd(c.cost.planContributionUsd)}
+                  </div>
+                )}
+              </td>
+              <td style={tdStyle}>
+                <div>{fmtPct(c.quotaAtCall.remainingRatio)}{c.quotaAtCall.windowLabel ? ` (${c.quotaAtCall.windowLabel})` : ''}</div>
+                <div style={{ fontSize: '10px', opacity: 0.7 }}>
+                  {c.quotaAtCall.planTier ? `${c.quotaAtCall.planTier} · ` : ''}
+                  {c.quotaAtCall.balanceUsd !== undefined ? fmtUsd(c.quotaAtCall.balanceUsd) : c.quotaAtCall.status}
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    )
   }
 
   return (
@@ -578,21 +753,74 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
               <tbody>
                 {overview.bySession.map((s) => {
                   const isExpanded = expandedSession === s.sessionGroup
-                  const calls = sessionRecords[s.sessionGroup]
+                  const children = s.children ?? []
+                  const hasChildren = children.length > 0
+                  const ownMetrics = s.own ?? s
+                  const mainTitle = s.sessionTitle || s.sessionId || s.sessionGroup
+                  const mainSessionId = s.sessionId ?? s.rootSessionId
+                  const canJumpMain = Boolean(onOpenSession && !s.isUnassignedSession && mainSessionId)
+                  const mainJumpDisabled = s.canOpen === false
+                  const singleCacheKey = `group:${s.sessionGroup}`
+                  const ownCacheKey = `own:${s.sessionGroup}`
+
                   return (
                     <Fragment key={s.sessionGroup}>
                       <tr
-                        onClick={() => void toggleSession(s.sessionGroup)}
+                        onClick={() => void toggleSession(s)}
                         style={{ cursor: 'pointer', background: isExpanded ? 'rgba(128, 128, 128, 0.08)' : undefined }}
                       >
                         <td style={tdStyle}>
-                          <div style={{ fontWeight: 600 }}>
-                            {isExpanded ? '▾ ' : '▸ '}
-                            {s.sessionGroup}
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' }}>
+                            <span style={{ fontWeight: 600 }}>
+                              {isExpanded ? '▾ ' : '▸ '}
+                            </span>
+                            {s.workspaceTitle && (
+                              <span style={badgeStyle} title={s.workspaceId ?? s.workspaceTitle}>
+                                {s.workspaceTitle}
+                              </span>
+                            )}
+                            <span style={{ fontWeight: 600 }}>
+                              {mainTitle}
+                            </span>
+                            {hasChildren && (
+                              <span
+                                style={{
+                                  ...badgeStyle,
+                                  background: 'rgba(37, 99, 235, 0.14)',
+                                  borderColor: 'rgba(37, 99, 235, 0.35)',
+                                }}
+                              >
+                                {t('usageSubagentsBadge', { count: children.length })}
+                              </span>
+                            )}
+                            {canJumpMain && mainSessionId && (
+                              <button
+                                type="button"
+                                disabled={mainJumpDisabled}
+                                title={mainJumpDisabled ? t('usageSessionUnavailable') : t('usageOpenSession')}
+                                style={{
+                                  ...jumpBtnStyle,
+                                  opacity: mainJumpDisabled ? 0.45 : 0.85,
+                                  cursor: mainJumpDisabled ? 'not-allowed' : 'pointer',
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  if (!mainJumpDisabled) onOpenSession?.(mainSessionId)
+                                }}
+                              >
+                                {t('usageOpenSession')} ↗
+                              </button>
+                            )}
                           </div>
-                          {s.isUnassignedSession && (
-                            <span style={{ fontSize: '10px', opacity: 0.7 }}>{t('usageUnassignedBadge')}</span>
-                          )}
+                          <div style={{ marginTop: '2px', fontSize: '10px', opacity: 0.65 }}>
+                            {s.isUnassignedSession ? (
+                              <span>{t('usageUnassignedBadge')}</span>
+                            ) : s.sessionId ? (
+                              <span style={{ fontFamily: 'monospace' }} title={s.sessionId}>
+                                {shortSessionId(s.sessionId)}
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
                         <td style={tdStyle}>{s.models.join(', ')}</td>
                         <td style={tdStyle}>{s.subscriptions.join(', ')}</td>
@@ -614,78 +842,163 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
                       {isExpanded && (
                         <tr>
                           <td colSpan={8} style={{ padding: '8px 12px', background: 'rgba(128, 128, 128, 0.04)' }}>
-                            {loadingSession === s.sessionGroup ? (
-                              <div style={{ fontSize: '12px', opacity: 0.7 }}>Loading…</div>
-                            ) : calls && calls.length > 0 ? (
+                            {!hasChildren ? (
+                              renderCallDetailsTable(singleCacheKey)
+                            ) : (
                               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                                 <thead>
                                   <tr>
-                                    <th style={thStyle}>{t('usageCallTime')}</th>
-                                    <th style={thStyle}>{t('usageCallModel')}</th>
-                                    <th style={thStyle}>{t('usageCallSub')}</th>
-                                    <th style={thStyle}>{t('usageCallStatus')}</th>
-                                    <th style={thStyle}>{t('usageCallTokens')}</th>
-                                    <th style={thStyle}>{t('usageCallCost')}</th>
-                                    <th style={thStyle}>{t('usageCallQuota')}</th>
+                                    <th style={thStyle}>{t('usageSessionCol')}</th>
+                                    <th style={thStyle}>{t('usageModelsCol')}</th>
+                                    <th style={thStyle}>{t('usageSubsCol')}</th>
+                                    <th style={thStyle}>{t('requestsCount')}</th>
+                                    <th style={thStyle}>{t('usageTokensCol')}</th>
+                                    <th style={thStyle}>{t('cacheHitRate')}</th>
+                                    <th style={thStyle}>{t('usageCostCol')}</th>
+                                    <th style={thStyle}>{t('usageLastSeenCol')}</th>
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {calls.map((c) => (
-                                    <tr key={c.id}>
-                                      <td style={tdStyle}>{fmtTime(c.timestamp)}</td>
+                                  {/* Main conversation own calls */}
+                                  <Fragment>
+                                    <tr
+                                      onClick={() => {
+                                        if (ownMetrics.requests > 0) {
+                                          void toggleChildNode(ownCacheKey, {
+                                            ...(mainSessionId ? { sessionId: mainSessionId } : { sessionGroup: s.sessionGroup }),
+                                          })
+                                        }
+                                      }}
+                                      style={{
+                                        cursor: ownMetrics.requests > 0 ? 'pointer' : 'default',
+                                        background: expandedNode === ownCacheKey ? 'rgba(128, 128, 128, 0.08)' : undefined,
+                                        opacity: ownMetrics.requests > 0 ? 1 : 0.6,
+                                      }}
+                                    >
                                       <td style={tdStyle}>
-                                        <div>{c.model}</div>
-                                        <div style={{ fontSize: '10px', opacity: 0.7 }}>
-                                          {c.reasoningEffort ?? 'default'} · {c.protocol}
+                                        <div style={{ fontWeight: 500 }}>
+                                          {ownMetrics.requests > 0 ? (expandedNode === ownCacheKey ? '▾ ' : '▸ ') : '· '}
+                                          {t('usageMainConversation')}
                                         </div>
                                       </td>
+                                      <td style={tdStyle}>{ownMetrics.models.join(', ') || '-'}</td>
+                                      <td style={tdStyle}>{ownMetrics.subscriptions.join(', ') || '-'}</td>
+                                      <td style={tdStyle}>{ownMetrics.requests} / {ownMetrics.failures}</td>
                                       <td style={tdStyle}>
-                                        <div>{c.subscriptionName}</div>
-                                        <div style={{ fontSize: '10px', opacity: 0.7 }}>
-                                          {c.routingReason}{c.isFailover ? ` · ${t('usageFailoverBadge')} #${c.attempt}` : ''}
-                                        </div>
+                                        {fmtNum(ownMetrics.inputTokens)} / {fmtNum(ownMetrics.cacheReadTokens)} / {fmtNum(ownMetrics.outputTokens)}
                                       </td>
+                                      <td style={tdStyle}>{fmtPct(ownMetrics.cacheHitRatio)}</td>
                                       <td style={tdStyle}>
-                                        <div style={{ color: c.status === 'success' ? '#22c55e' : '#ef4444' }}>
-                                          {c.status}{c.httpStatus ? ` (${c.httpStatus})` : ''}
-                                        </div>
-                                        <div style={{ fontSize: '10px', opacity: 0.7 }}>
-                                          {c.durationMs}ms{c.ttftMs !== undefined ? ` / TTFT ${c.ttftMs}ms` : ''}
-                                        </div>
-                                        {c.error && (
-                                          <div style={{ fontSize: '10px', color: '#ef4444', maxWidth: '220px', wordBreak: 'break-word' }}>
-                                            {c.error}
-                                          </div>
-                                        )}
-                                      </td>
-                                      <td style={tdStyle}>
-                                        <div>in {fmtNum(c.usage.inputTokens)} · read {fmtNum(c.usage.cacheReadTokens)}</div>
-                                        <div style={{ fontSize: '10px', opacity: 0.75 }}>
-                                          write {fmtNum(c.usage.cacheWriteTokens)} · out {fmtNum(c.usage.outputTokens)}
-                                          {c.usage.reasoningTokens > 0 ? ` · reason ${fmtNum(c.usage.reasoningTokens)}` : ''}
-                                        </div>
-                                      </td>
-                                      <td style={tdStyle}>
-                                        <div>{fmtUsd(c.cost.total)} <span style={{ fontSize: '10px', opacity: 0.7 }}>({costBadgeLabel(c.cost.source)})</span></div>
-                                        {c.cost.planContributionUsd !== undefined && (
+                                        <div>{fmtUsd(ownMetrics.totalCost)}</div>
+                                        {ownMetrics.planContributionUsd > 0 && (
                                           <div style={{ fontSize: '10px', opacity: 0.75 }}>
-                                            {c.cost.usageType ?? 'plan'}: {fmtUsd(c.cost.planContributionUsd)}
+                                            Plan: {fmtUsd(ownMetrics.planContributionUsd)}
                                           </div>
                                         )}
                                       </td>
                                       <td style={tdStyle}>
-                                        <div>{fmtPct(c.quotaAtCall.remainingRatio)}{c.quotaAtCall.windowLabel ? ` (${c.quotaAtCall.windowLabel})` : ''}</div>
-                                        <div style={{ fontSize: '10px', opacity: 0.7 }}>
-                                          {c.quotaAtCall.planTier ? `${c.quotaAtCall.planTier} · ` : ''}
-                                          {c.quotaAtCall.balanceUsd !== undefined ? fmtUsd(c.quotaAtCall.balanceUsd) : c.quotaAtCall.status}
-                                        </div>
+                                        {ownMetrics.lastSeenAt > 0 ? fmtTime(ownMetrics.lastSeenAt) : '-'}
                                       </td>
                                     </tr>
-                                  ))}
+                                    {expandedNode === ownCacheKey && (
+                                      <tr>
+                                        <td colSpan={8} style={{ padding: '8px 16px', background: 'rgba(128, 128, 128, 0.05)' }}>
+                                          {renderCallDetailsTable(ownCacheKey)}
+                                        </td>
+                                      </tr>
+                                    )}
+                                  </Fragment>
+
+                                  {/* Child subagent rows */}
+                                  {children.map((child) => {
+                                    const childKey = `child:${child.sessionId}`
+                                    const childExpanded = expandedNode === childKey
+                                    const childLabel = child.subagentLabel || child.sessionTitle || shortSessionId(child.sessionId)
+                                    const depth = child.delegationDepth ?? 1
+                                    const canJumpChild = Boolean(onOpenSession)
+                                    const childJumpDisabled = !child.canOpen
+                                    const childTarget: SessionOpenTarget = child.parentSessionId
+                                      ? {
+                                          parentSessionId: child.parentSessionId,
+                                          childSessionId: child.sessionId,
+                                          mode:
+                                            child.subagentMode === 'one-shot' || child.subagentMode === 'continuable'
+                                              ? child.subagentMode
+                                              : 'unknown',
+                                        }
+                                      : child.sessionId
+
+                                    return (
+                                      <Fragment key={child.sessionId}>
+                                        <tr
+                                          onClick={() => void toggleChildNode(childKey, { sessionId: child.sessionId })}
+                                          style={{
+                                            cursor: 'pointer',
+                                            background: childExpanded ? 'rgba(128, 128, 128, 0.08)' : undefined,
+                                          }}
+                                        >
+                                          <td style={{ ...tdStyle, paddingLeft: `${8 + Math.max(0, depth - 1) * 14}px` }}>
+                                            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' }}>
+                                              <span>{childExpanded ? '▾ ' : '▸ '}</span>
+                                              {depth > 1 && (
+                                                <span style={{ fontSize: '10px', opacity: 0.6 }}>↳{depth}</span>
+                                              )}
+                                              <span style={badgeStyle}>
+                                                {child.subagentName || t('usageSubagentFallback')}
+                                              </span>
+                                              <span style={{ fontWeight: 500 }}>{childLabel}</span>
+                                              {canJumpChild && (
+                                                <button
+                                                  type="button"
+                                                  disabled={childJumpDisabled}
+                                                  title={childJumpDisabled ? t('usageSessionUnavailable') : t('usageOpenSession')}
+                                                  style={{
+                                                    ...jumpBtnStyle,
+                                                    opacity: childJumpDisabled ? 0.45 : 0.85,
+                                                    cursor: childJumpDisabled ? 'not-allowed' : 'pointer',
+                                                  }}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation()
+                                                    if (!childJumpDisabled) onOpenSession?.(childTarget)
+                                                  }}
+                                                >
+                                                  {t('usageOpenSession')} ↗
+                                                </button>
+                                              )}
+                                            </div>
+                                            <div style={{ marginTop: '2px', fontSize: '10px', opacity: 0.6, fontFamily: 'monospace' }} title={child.sessionId}>
+                                              {shortSessionId(child.sessionId)}
+                                            </div>
+                                          </td>
+                                          <td style={tdStyle}>{child.models.join(', ')}</td>
+                                          <td style={tdStyle}>{child.subscriptions.join(', ')}</td>
+                                          <td style={tdStyle}>{child.requests} / {child.failures}</td>
+                                          <td style={tdStyle}>
+                                            {fmtNum(child.inputTokens)} / {fmtNum(child.cacheReadTokens)} / {fmtNum(child.outputTokens)}
+                                          </td>
+                                          <td style={tdStyle}>{fmtPct(child.cacheHitRatio)}</td>
+                                          <td style={tdStyle}>
+                                            <div>{fmtUsd(child.totalCost)}</div>
+                                            {child.planContributionUsd > 0 && (
+                                              <div style={{ fontSize: '10px', opacity: 0.75 }}>
+                                                Plan: {fmtUsd(child.planContributionUsd)}
+                                              </div>
+                                            )}
+                                          </td>
+                                          <td style={tdStyle}>{fmtTime(child.lastSeenAt)}</td>
+                                        </tr>
+                                        {childExpanded && (
+                                          <tr>
+                                            <td colSpan={8} style={{ padding: '8px 16px', background: 'rgba(128, 128, 128, 0.05)' }}>
+                                              {renderCallDetailsTable(childKey)}
+                                            </td>
+                                          </tr>
+                                        )}
+                                      </Fragment>
+                                    )
+                                  })}
                                 </tbody>
                               </table>
-                            ) : (
-                              <div style={{ fontSize: '12px', opacity: 0.7 }}>{t('usageEmpty')}</div>
                             )}
                           </td>
                         </tr>

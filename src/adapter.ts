@@ -36,6 +36,7 @@ import {
   type UpstreamCostMeta,
 } from './protocols/sse.ts'
 import { calculateCost, resolveSessionGroup, snapshotQuotaAtCall, type UsageRecord, type UsageStatus, type UsageStore, type UsageTokenMetrics } from './usage-store.ts'
+import type { SessionContextMetadata } from './session-meta.ts'
 
 export interface OpenDesignAdapterDeps {
   getOptions: () => PluginOptions
@@ -43,6 +44,7 @@ export interface OpenDesignAdapterDeps {
   quotaManager: QuotaManager
   router: SubscriptionRouter
   usageStore?: UsageStore
+  resolveSessionContext?: (sessionId: string) => SessionContextMetadata | undefined
   getAttachments?: () => AttachmentStoreLike | undefined
   mapHostPath?: (hostPath: string) => string | undefined
   fetchImpl?: typeof fetch
@@ -391,8 +393,10 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
 
       const startedAt = Date.now()
       const protocol = resolveProtocolForRequest(subscription, options.model, pluginOptions)
+      const sessionIdStr = options.sessionId ? String(options.sessionId) : undefined
+      const initialSessionCtx = sessionIdStr ? this.deps.resolveSessionContext?.(sessionIdStr) : undefined
       const { sessionGroup, isUnassignedSession } = resolveSessionGroup(
-        options.sessionId ? String(options.sessionId) : undefined,
+        sessionIdStr,
         options.purpose ? String(options.purpose) : undefined,
       )
       let firstTokenAt: number | undefined
@@ -404,6 +408,10 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       const emitUsageRecord = (status: UsageStatus, httpStatus?: number, errorMsg?: string): void => {
         if (recorded || !this.deps.usageStore) return
         recorded = true
+        const latestSessionCtx = sessionIdStr
+          ? (this.deps.resolveSessionContext?.(sessionIdStr) ?? initialSessionCtx)
+          : undefined
+        const sessionCtx = latestSessionCtx ?? initialSessionCtx
         const finishedAt = Date.now()
         const inputTokens = observedUsage?.inputTokens ?? 0
         const cacheReadTokens = observedUsage?.cacheReadTokens ?? 0
@@ -434,9 +442,19 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         const record: UsageRecord = {
           id: randomUUID(),
           timestamp: startedAt,
-          ...(options.sessionId ? { sessionId: String(options.sessionId) } : {}),
+          ...(sessionIdStr ? { sessionId: sessionIdStr } : {}),
           sessionGroup,
           isUnassignedSession,
+          ...(sessionCtx?.parentSessionId ? { parentSessionId: sessionCtx.parentSessionId } : {}),
+          ...(sessionCtx?.rootSessionId ? { rootSessionId: sessionCtx.rootSessionId } : {}),
+          ...(sessionCtx?.sessionOrigin ? { sessionOrigin: sessionCtx.sessionOrigin } : {}),
+          ...(sessionCtx?.delegationDepth !== undefined ? { delegationDepth: sessionCtx.delegationDepth } : {}),
+          ...(sessionCtx?.subagentName ? { subagentName: sessionCtx.subagentName } : {}),
+          ...(sessionCtx?.subagentLabel ? { subagentLabel: sessionCtx.subagentLabel } : {}),
+          ...(sessionCtx?.subagentMode ? { subagentMode: sessionCtx.subagentMode } : {}),
+          ...(sessionCtx?.sessionTitle ? { sessionTitle: sessionCtx.sessionTitle } : {}),
+          ...(sessionCtx?.workspaceId ? { workspaceId: sessionCtx.workspaceId } : {}),
+          ...(sessionCtx?.workspaceTitle ? { workspaceTitle: sessionCtx.workspaceTitle } : {}),
           ...(options.purpose ? { purpose: String(options.purpose) } : {}),
           ...(providerRequestId ? { providerRequestId } : {}),
           subscriptionId: subscription.id,

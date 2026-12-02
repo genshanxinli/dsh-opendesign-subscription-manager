@@ -492,14 +492,125 @@ function expandHomeDir(p: string): string {
   return p
 }
 
+interface MetricsAccumulator {
+  firstSeenAt: number
+  lastSeenAt: number
+  requests: number
+  successes: number
+  failures: number
+  aborts: number
+  models: Set<string>
+  subscriptions: Set<string>
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  totalTokens: number
+  totalCost: number
+  walletChargedUsd: number
+  planContributionUsd: number
+  reconciledCost: number
+  actualCost: number
+  estimatedCost: number
+  currency: string
+}
+
+function createMetricsAccumulator(currency = 'USD'): MetricsAccumulator {
+  return {
+    firstSeenAt: 0,
+    lastSeenAt: 0,
+    requests: 0,
+    successes: 0,
+    failures: 0,
+    aborts: 0,
+    models: new Set(),
+    subscriptions: new Set(),
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+    totalCost: 0,
+    walletChargedUsd: 0,
+    planContributionUsd: 0,
+    reconciledCost: 0,
+    actualCost: 0,
+    estimatedCost: 0,
+    currency,
+  }
+}
+
+function accumulateMetricRecord(acc: MetricsAccumulator, r: UsageRecord): void {
+  if (acc.requests === 0) {
+    acc.firstSeenAt = r.timestamp
+    acc.lastSeenAt = r.timestamp
+    if (r.cost.currency) acc.currency = r.cost.currency
+  } else {
+    acc.firstSeenAt = Math.min(acc.firstSeenAt, r.timestamp)
+    acc.lastSeenAt = Math.max(acc.lastSeenAt, r.timestamp)
+  }
+  acc.requests += 1
+  if (r.status === 'success') acc.successes += 1
+  else if (r.status === 'error') acc.failures += 1
+  else acc.aborts += 1
+
+  acc.models.add(r.model)
+  acc.subscriptions.add(r.subscriptionName || r.subscriptionId)
+  acc.inputTokens += r.usage.inputTokens
+  acc.cacheReadTokens += r.usage.cacheReadTokens
+  acc.cacheWriteTokens += r.usage.cacheWriteTokens
+  acc.outputTokens += r.usage.outputTokens
+  acc.reasoningTokens += r.usage.reasoningTokens
+  acc.totalTokens += r.usage.totalTokens
+  acc.totalCost += r.cost.total
+  acc.walletChargedUsd += r.cost.walletChargedUsd ?? (r.cost.source === 'reconciled' ? 0 : r.cost.total)
+  acc.planContributionUsd += r.cost.planContributionUsd ?? 0
+  if (r.cost.source === 'reconciled') acc.reconciledCost += r.cost.total
+  else if (r.cost.source === 'actual') acc.actualCost += r.cost.total
+  else if (r.cost.source === 'estimated') acc.estimatedCost += r.cost.total
+}
+
+function finalizeMetrics(acc: MetricsAccumulator): SessionUsageNodeMetrics {
+  const prompt = acc.inputTokens + acc.cacheReadTokens + acc.cacheWriteTokens
+  return {
+    firstSeenAt: acc.firstSeenAt,
+    lastSeenAt: acc.lastSeenAt,
+    requests: acc.requests,
+    successes: acc.successes,
+    failures: acc.failures,
+    aborts: acc.aborts,
+    models: [...acc.models],
+    subscriptions: [...acc.subscriptions],
+    inputTokens: acc.inputTokens,
+    cacheReadTokens: acc.cacheReadTokens,
+    cacheWriteTokens: acc.cacheWriteTokens,
+    outputTokens: acc.outputTokens,
+    reasoningTokens: acc.reasoningTokens,
+    totalTokens: acc.totalTokens,
+    cacheHitRatio: prompt > 0 ? acc.cacheReadTokens / prompt : 0,
+    totalCost: roundUsd(acc.totalCost),
+    walletChargedUsd: roundUsd(acc.walletChargedUsd),
+    planContributionUsd: roundUsd(acc.planContributionUsd),
+    reconciledCost: roundUsd(acc.reconciledCost),
+    actualCost: roundUsd(acc.actualCost),
+    estimatedCost: roundUsd(acc.estimatedCost),
+    currency: acc.currency,
+  }
+}
+
 export class UsageStore {
   private readonly getOptions: () => PluginOptions
   private readonly explicitLogFilePath?: string
   private readonly now: () => number
   private readonly onLog?: (level: 'info' | 'warn', message: string) => void
+  private readonly resolveSessionMetadataFn?: UsageStoreOptions['resolveSessionMetadata']
+  private readonly resolveSessionMetadataSyncFn?: UsageStoreOptions['resolveSessionMetadataSync']
 
   private records: UsageRecord[] = []
   private readonly learnedPricing = new Map<string, ModelPricing>()
+  private readonly sessionMetaCache = new Map<string, SessionContextMetadata>()
   private writeQueue: Promise<void> = Promise.resolve()
 
   constructor(options: UsageStoreOptions) {
@@ -507,6 +618,108 @@ export class UsageStore {
     this.explicitLogFilePath = options.logFilePath
     this.now = options.now ?? (() => Date.now())
     this.onLog = options.onLog
+    this.resolveSessionMetadataFn = options.resolveSessionMetadata
+    this.resolveSessionMetadataSyncFn = options.resolveSessionMetadataSync
+  }
+
+  invalidateSessionMetadata(sessionId?: string): void {
+    if (sessionId) {
+      this.sessionMetaCache.delete(sessionId)
+    } else {
+      this.sessionMetaCache.clear()
+    }
+  }
+
+  private getMetaSync(sessionId?: string): SessionContextMetadata | undefined {
+    if (!sessionId) return undefined
+    const live = this.resolveSessionMetadataSyncFn?.(sessionId)
+    if (live) {
+      this.sessionMetaCache.set(sessionId, live)
+      return live
+    }
+    return this.sessionMetaCache.get(sessionId)
+  }
+
+  async resolveMetadataForRecords(records: readonly UsageRecord[] = this.records): Promise<void> {
+    if (!this.resolveSessionMetadataFn) return
+
+    const sessionIds = new Set<string>()
+    for (const r of records) {
+      if (r.sessionId) sessionIds.add(r.sessionId)
+      if (r.rootSessionId) sessionIds.add(r.rootSessionId)
+      if (r.parentSessionId) sessionIds.add(r.parentSessionId)
+    }
+    if (sessionIds.size === 0) return
+
+    const resolveManyIds = async (ids: Iterable<string>): Promise<string[]> => {
+      const discoveredRoots: string[] = []
+      await Promise.all(
+        [...ids].map(async (id) => {
+          const meta = await Promise.resolve(this.resolveSessionMetadataFn!(id)).catch(() => undefined)
+          if (meta) {
+            this.sessionMetaCache.set(id, meta)
+            if (meta.rootSessionId && !sessionIds.has(meta.rootSessionId)) {
+              discoveredRoots.push(meta.rootSessionId)
+            }
+          }
+        }),
+      )
+      return discoveredRoots
+    }
+
+    const extraRoots = await resolveManyIds(sessionIds)
+    if (extraRoots.length > 0) {
+      const uniqueExtra = [...new Set(extraRoots)]
+      for (const id of uniqueExtra) sessionIds.add(id)
+      await resolveManyIds(uniqueExtra)
+    }
+
+    // Backfill missing lineage & snapshot fields on in-memory records
+    for (let i = 0; i < records.length; i += 1) {
+      const r = records[i]!
+      if (!r.sessionId) continue
+      const meta = this.sessionMetaCache.get(r.sessionId)
+      if (!meta) continue
+      const rootMeta = meta.rootSessionId ? this.sessionMetaCache.get(meta.rootSessionId) : undefined
+
+      const nextParent = r.parentSessionId ?? meta.parentSessionId
+      const nextRoot = r.rootSessionId ?? meta.rootSessionId
+      const nextOrigin = r.sessionOrigin ?? meta.sessionOrigin
+      const nextDepth = r.delegationDepth ?? meta.delegationDepth
+      const nextSubName = meta.subagentName ?? r.subagentName
+      const nextSubLabel = meta.subagentLabel ?? r.subagentLabel
+      const nextSubMode = meta.subagentMode ?? r.subagentMode
+      const nextTitle = meta.sessionTitle ?? r.sessionTitle
+      const nextWsId = meta.workspaceId ?? rootMeta?.workspaceId ?? r.workspaceId
+      const nextWsTitle = meta.workspaceTitle ?? rootMeta?.workspaceTitle ?? r.workspaceTitle
+
+      if (
+        nextParent !== r.parentSessionId
+        || nextRoot !== r.rootSessionId
+        || nextOrigin !== r.sessionOrigin
+        || nextDepth !== r.delegationDepth
+        || nextSubName !== r.subagentName
+        || nextSubLabel !== r.subagentLabel
+        || nextSubMode !== r.subagentMode
+        || nextTitle !== r.sessionTitle
+        || nextWsId !== r.workspaceId
+        || nextWsTitle !== r.workspaceTitle
+      ) {
+        (records as UsageRecord[])[i] = {
+          ...r,
+          ...(nextParent !== undefined ? { parentSessionId: nextParent } : {}),
+          ...(nextRoot !== undefined ? { rootSessionId: nextRoot } : {}),
+          ...(nextOrigin !== undefined ? { sessionOrigin: nextOrigin } : {}),
+          ...(nextDepth !== undefined ? { delegationDepth: nextDepth } : {}),
+          ...(nextSubName !== undefined ? { subagentName: nextSubName } : {}),
+          ...(nextSubLabel !== undefined ? { subagentLabel: nextSubLabel } : {}),
+          ...(nextSubMode !== undefined ? { subagentMode: nextSubMode } : {}),
+          ...(nextTitle !== undefined ? { sessionTitle: nextTitle } : {}),
+          ...(nextWsId !== undefined ? { workspaceId: nextWsId } : {}),
+          ...(nextWsTitle !== undefined ? { workspaceTitle: nextWsTitle } : {}),
+        }
+      }
+    }
   }
 
   resolveLogFilePath(): string {
@@ -824,25 +1037,104 @@ export class UsageStore {
     }
   }
 
+  private enrichRecord(r: UsageRecord): UsageRecord {
+    if (!r.sessionId) return r
+    const meta = this.getMetaSync(r.sessionId)
+    const rootId = r.rootSessionId ?? meta?.rootSessionId
+    const rootMeta = rootId ? this.getMetaSync(rootId) : undefined
+    if (!meta && !rootMeta) return r
+
+    const parentSessionId = r.parentSessionId ?? meta?.parentSessionId
+    const rootSessionId = rootId
+    const sessionOrigin = r.sessionOrigin ?? meta?.sessionOrigin
+    const delegationDepth = r.delegationDepth ?? meta?.delegationDepth
+    const subagentName = meta?.subagentName ?? r.subagentName
+    const subagentLabel = meta?.subagentLabel ?? r.subagentLabel
+    const subagentMode = meta?.subagentMode ?? r.subagentMode
+    const sessionTitle = meta?.sessionTitle ?? r.sessionTitle
+    const workspaceId = meta?.workspaceId ?? rootMeta?.workspaceId ?? r.workspaceId
+    const workspaceTitle = meta?.workspaceTitle ?? rootMeta?.workspaceTitle ?? r.workspaceTitle
+
+    return {
+      ...r,
+      ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+      ...(rootSessionId !== undefined ? { rootSessionId } : {}),
+      ...(sessionOrigin !== undefined ? { sessionOrigin } : {}),
+      ...(delegationDepth !== undefined ? { delegationDepth } : {}),
+      ...(subagentName !== undefined ? { subagentName } : {}),
+      ...(subagentLabel !== undefined ? { subagentLabel } : {}),
+      ...(subagentMode !== undefined ? { subagentMode } : {}),
+      ...(sessionTitle !== undefined ? { sessionTitle } : {}),
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      ...(workspaceTitle !== undefined ? { workspaceTitle } : {}),
+    }
+  }
+
+  private isSubagentRecord(r: UsageRecord): boolean {
+    if (r.isUnassignedSession) return false
+    if (r.sessionOrigin === 'subagent') return true
+    if (r.sessionOrigin === 'side') return false
+    if (r.rootSessionId && r.sessionId && r.rootSessionId !== r.sessionId) return true
+    if (r.parentSessionId) return true
+    return false
+  }
+
+  private resolveRootGroup(r: UsageRecord): string {
+    if (r.isUnassignedSession) return r.sessionGroup
+    if (this.isSubagentRecord(r)) {
+      return r.rootSessionId ?? r.parentSessionId ?? r.sessionGroup
+    }
+    return r.sessionId ?? r.sessionGroup
+  }
+
   private filterRecords(filter?: UsageQueryFilter): UsageRecord[] {
     const f = filter ?? {}
     const includeUnassigned = f.includeUnassigned !== false
     const needle = f.search?.trim().toLowerCase()
 
-    return this.records.filter((r) => {
-      if (f.from !== undefined && r.timestamp < f.from) return false
-      if (f.to !== undefined && r.timestamp > f.to) return false
-      if (f.subscriptionId && r.subscriptionId !== f.subscriptionId) return false
-      if (f.model && r.model !== f.model) return false
-      if (f.sessionGroup && r.sessionGroup !== f.sessionGroup) return false
-      if (f.status && r.status !== f.status) return false
-      if (!includeUnassigned && r.isUnassignedSession) return false
-      if (needle) {
-        const hay = `${r.sessionGroup} ${r.sessionId ?? ''} ${r.model} ${r.subscriptionName} ${r.subscriptionId} ${r.purpose ?? ''}`.toLowerCase()
-        if (!hay.includes(needle)) return false
+    const result: UsageRecord[] = []
+    for (const raw of this.records) {
+      if (f.from !== undefined && raw.timestamp < f.from) continue
+      if (f.to !== undefined && raw.timestamp > f.to) continue
+      if (f.subscriptionId && raw.subscriptionId !== f.subscriptionId) continue
+      if (f.model && raw.model !== f.model) continue
+      if (f.status && raw.status !== f.status) continue
+      if (!includeUnassigned && raw.isUnassignedSession) continue
+
+      const r = this.enrichRecord(raw)
+      if (f.sessionGroup) {
+        const rootGroup = this.resolveRootGroup(r)
+        if (r.sessionGroup !== f.sessionGroup && rootGroup !== f.sessionGroup) continue
       }
-      return true
-    })
+      if (needle) {
+        const rootId = this.resolveRootGroup(r)
+        const rootMeta = !r.isUnassignedSession ? this.getMetaSync(rootId) : undefined
+        const hay = [
+          r.sessionGroup,
+          r.sessionId ?? '',
+          r.rootSessionId ?? '',
+          r.parentSessionId ?? '',
+          r.sessionTitle ?? '',
+          rootMeta?.sessionTitle ?? '',
+          r.workspaceTitle ?? '',
+          rootMeta?.workspaceTitle ?? '',
+          r.subagentName ?? '',
+          r.subagentLabel ?? '',
+          r.model,
+          r.subscriptionName,
+          r.subscriptionId,
+          r.purpose ?? '',
+        ].join(' ').toLowerCase()
+        if (!hay.includes(needle)) continue
+      }
+      result.push(r)
+    }
+    return result
+  }
+
+  async queryAsync(filter?: UsageQueryFilter): Promise<UsageOverviewPayload> {
+    await this.resolveMetadataForRecords()
+    return this.query(filter)
   }
 
   query(filter?: UsageQueryFilter): UsageOverviewPayload {
@@ -865,33 +1157,34 @@ export class UsageStore {
     let actualCost = 0
     let estimatedCost = 0
 
-    const sessionMap = new Map<string, {
+    interface ChildAccumulator {
+      sessionId: string
+      sessionGroup: string
+      parentSessionId?: string
+      rootSessionId?: string
+      delegationDepth?: number
+      subagentName?: string
+      subagentLabel?: string
+      subagentMode?: string
+      sessionTitle?: string
+      metrics: MetricsAccumulator
+    }
+
+    interface RootSessionAccumulator {
       sessionGroup: string
       sessionId?: string
+      rootSessionId?: string
       isUnassignedSession: boolean
       purpose?: string
-      firstSeenAt: number
-      lastSeenAt: number
-      requests: number
-      successes: number
-      failures: number
-      aborts: number
-      models: Set<string>
-      subscriptions: Set<string>
-      inputTokens: number
-      cacheReadTokens: number
-      cacheWriteTokens: number
-      outputTokens: number
-      reasoningTokens: number
-      totalTokens: number
-      totalCost: number
-      walletChargedUsd: number
-      planContributionUsd: number
-      reconciledCost: number
-      actualCost: number
-      estimatedCost: number
-      currency: string
-    }>()
+      mainSessionTitle?: string
+      fallbackWorkspaceId?: string
+      fallbackWorkspaceTitle?: string
+      total: MetricsAccumulator
+      own: MetricsAccumulator
+      children: Map<string, ChildAccumulator>
+    }
+
+    const sessionMap = new Map<string, RootSessionAccumulator>()
 
     const subMap = new Map<string, {
       subscriptionId: string
@@ -951,58 +1244,64 @@ export class UsageStore {
       else if (r.cost.source === 'actual') actualCost += r.cost.total
       else if (r.cost.source === 'estimated') estimatedCost += r.cost.total
 
-      // Session aggregation
-      let s = sessionMap.get(r.sessionGroup)
+      // Hierarchical Session aggregation (main + descendants rolled up under rootSessionGroup)
+      const isChild = this.isSubagentRecord(r)
+      const rootGroup = this.resolveRootGroup(r)
+      const rootSessionId = r.isUnassignedSession ? undefined : rootGroup
+
+      let s = sessionMap.get(rootGroup)
       if (!s) {
         s = {
-          sessionGroup: r.sessionGroup,
-          sessionId: r.sessionId,
+          sessionGroup: rootGroup,
+          sessionId: r.isUnassignedSession ? r.sessionId : rootGroup,
+          ...(rootSessionId ? { rootSessionId } : {}),
           isUnassignedSession: r.isUnassignedSession,
-          purpose: r.purpose,
-          firstSeenAt: r.timestamp,
-          lastSeenAt: r.timestamp,
-          requests: 0,
-          successes: 0,
-          failures: 0,
-          aborts: 0,
-          models: new Set(),
-          subscriptions: new Set(),
-          inputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 0,
-          reasoningTokens: 0,
-          totalTokens: 0,
-          totalCost: 0,
-          walletChargedUsd: 0,
-          planContributionUsd: 0,
-          reconciledCost: 0,
-          actualCost: 0,
-          estimatedCost: 0,
-          currency: r.cost.currency || 'USD',
+          ...(!isChild && r.purpose ? { purpose: r.purpose } : {}),
+          total: createMetricsAccumulator(r.cost.currency || 'USD'),
+          own: createMetricsAccumulator(r.cost.currency || 'USD'),
+          children: new Map(),
         }
-        sessionMap.set(r.sessionGroup, s)
+        sessionMap.set(rootGroup, s)
       }
-      s.firstSeenAt = Math.min(s.firstSeenAt, r.timestamp)
-      s.lastSeenAt = Math.max(s.lastSeenAt, r.timestamp)
-      s.requests += 1
-      if (r.status === 'success') s.successes += 1
-      else if (r.status === 'error') s.failures += 1
-      else s.aborts += 1
-      s.models.add(r.model)
-      s.subscriptions.add(r.subscriptionName || r.subscriptionId)
-      s.inputTokens += r.usage.inputTokens
-      s.cacheReadTokens += r.usage.cacheReadTokens
-      s.cacheWriteTokens += r.usage.cacheWriteTokens
-      s.outputTokens += r.usage.outputTokens
-      s.reasoningTokens += r.usage.reasoningTokens
-      s.totalTokens += r.usage.totalTokens
-      s.totalCost += r.cost.total
-      s.walletChargedUsd += r.cost.walletChargedUsd ?? (r.cost.source === 'reconciled' ? 0 : r.cost.total)
-      s.planContributionUsd += r.cost.planContributionUsd ?? 0
-      if (r.cost.source === 'reconciled') s.reconciledCost += r.cost.total
-      else if (r.cost.source === 'actual') s.actualCost += r.cost.total
-      else if (r.cost.source === 'estimated') s.estimatedCost += r.cost.total
+
+      if (!s.fallbackWorkspaceId && r.workspaceId) s.fallbackWorkspaceId = r.workspaceId
+      if (!s.fallbackWorkspaceTitle && r.workspaceTitle) s.fallbackWorkspaceTitle = r.workspaceTitle
+
+      accumulateMetricRecord(s.total, r)
+
+      if (!isChild) {
+        if (!s.mainSessionTitle && r.sessionTitle) s.mainSessionTitle = r.sessionTitle
+        if (!s.purpose && r.purpose) s.purpose = r.purpose
+        accumulateMetricRecord(s.own, r)
+      } else {
+        const childId = r.sessionId ?? r.sessionGroup
+        let child = s.children.get(childId)
+        if (!child) {
+          child = {
+            sessionId: childId,
+            sessionGroup: r.sessionGroup,
+            parentSessionId: r.parentSessionId,
+            rootSessionId: r.rootSessionId ?? rootSessionId,
+            delegationDepth: r.delegationDepth,
+            subagentName: r.subagentName,
+            subagentLabel: r.subagentLabel,
+            subagentMode: r.subagentMode,
+            sessionTitle: r.sessionTitle,
+            metrics: createMetricsAccumulator(r.cost.currency || 'USD'),
+          }
+          s.children.set(childId, child)
+        } else {
+          if (!child.parentSessionId && r.parentSessionId) child.parentSessionId = r.parentSessionId
+          if (child.delegationDepth === undefined && r.delegationDepth !== undefined) {
+            child.delegationDepth = r.delegationDepth
+          }
+          if (!child.subagentName && r.subagentName) child.subagentName = r.subagentName
+          if (!child.subagentLabel && r.subagentLabel) child.subagentLabel = r.subagentLabel
+          if (!child.subagentMode && r.subagentMode) child.subagentMode = r.subagentMode
+          if (!child.sessionTitle && r.sessionTitle) child.sessionTitle = r.sessionTitle
+        }
+        accumulateMetricRecord(child.metrics, r)
+      }
 
       // Subscription aggregation
       let sub = subMap.get(r.subscriptionId)
@@ -1085,34 +1384,61 @@ export class UsageStore {
     const totalPrompt = inputTokens + cacheReadTokens + cacheWriteTokens
     const bySession: SessionUsageSummary[] = [...sessionMap.values()]
       .map((s) => {
-        const prompt = s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens
+        const rootMeta = !s.isUnassignedSession ? this.getMetaSync(s.rootSessionId ?? s.sessionId) : undefined
+        const sessionTitle = rootMeta?.sessionTitle ?? s.mainSessionTitle
+        const workspaceId = rootMeta?.workspaceId ?? s.fallbackWorkspaceId
+        const workspaceTitle = rootMeta?.workspaceTitle ?? s.fallbackWorkspaceTitle
+        const canOpen = !s.isUnassignedSession
+          && Boolean(s.sessionId)
+          && (rootMeta?.canOpen ?? true)
+
+        const children: SubagentUsageSummary[] = [...s.children.values()]
+          .map((c) => {
+            const childMeta = this.getMetaSync(c.sessionId)
+            const childName = childMeta?.subagentName ?? c.subagentName
+            const childLabel = childMeta?.subagentLabel ?? c.subagentLabel
+            const childMode = childMeta?.subagentMode ?? c.subagentMode
+            const childTitle = childMeta?.sessionTitle ?? c.sessionTitle
+            const childCanOpen = childMeta?.canOpen ?? (childMode !== 'external')
+            return {
+              sessionId: c.sessionId,
+              sessionGroup: c.sessionGroup,
+              ...((childMeta?.parentSessionId ?? c.parentSessionId)
+                ? { parentSessionId: childMeta?.parentSessionId ?? c.parentSessionId }
+                : {}),
+              ...((childMeta?.rootSessionId ?? c.rootSessionId)
+                ? { rootSessionId: childMeta?.rootSessionId ?? c.rootSessionId }
+                : {}),
+              ...((childMeta?.delegationDepth ?? c.delegationDepth) !== undefined
+                ? { delegationDepth: childMeta?.delegationDepth ?? c.delegationDepth }
+                : {}),
+              ...(childName ? { subagentName: childName } : {}),
+              ...(childLabel ? { subagentLabel: childLabel } : {}),
+              ...(childMode ? { subagentMode: childMode } : {}),
+              ...(childTitle ? { sessionTitle: childTitle } : {}),
+              canOpen: childCanOpen,
+              ...finalizeMetrics(c.metrics),
+            }
+          })
+          .sort((a, b) => (
+            a.firstSeenAt - b.firstSeenAt
+            || (a.delegationDepth ?? 0) - (b.delegationDepth ?? 0)
+            || a.sessionId.localeCompare(b.sessionId)
+          ))
+
         return {
           sessionGroup: s.sessionGroup,
           ...(s.sessionId ? { sessionId: s.sessionId } : {}),
+          ...(s.rootSessionId ? { rootSessionId: s.rootSessionId } : {}),
           isUnassignedSession: s.isUnassignedSession,
           ...(s.purpose ? { purpose: s.purpose } : {}),
-          firstSeenAt: s.firstSeenAt,
-          lastSeenAt: s.lastSeenAt,
-          requests: s.requests,
-          successes: s.successes,
-          failures: s.failures,
-          aborts: s.aborts,
-          models: [...s.models],
-          subscriptions: [...s.subscriptions],
-          inputTokens: s.inputTokens,
-          cacheReadTokens: s.cacheReadTokens,
-          cacheWriteTokens: s.cacheWriteTokens,
-          outputTokens: s.outputTokens,
-          reasoningTokens: s.reasoningTokens,
-          totalTokens: s.totalTokens,
-          cacheHitRatio: prompt > 0 ? s.cacheReadTokens / prompt : 0,
-          totalCost: roundUsd(s.totalCost),
-          walletChargedUsd: roundUsd(s.walletChargedUsd),
-          planContributionUsd: roundUsd(s.planContributionUsd),
-          reconciledCost: roundUsd(s.reconciledCost),
-          actualCost: roundUsd(s.actualCost),
-          estimatedCost: roundUsd(s.estimatedCost),
-          currency: s.currency,
+          ...(sessionTitle ? { sessionTitle } : {}),
+          ...(workspaceId ? { workspaceId } : {}),
+          ...(workspaceTitle ? { workspaceTitle } : {}),
+          canOpen,
+          own: finalizeMetrics(s.own),
+          children,
+          ...finalizeMetrics(s.total),
         }
       })
       .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
@@ -1203,12 +1529,41 @@ export class UsageStore {
     }
   }
 
-  getSessionRecords(sessionGroup: string, filter?: Pick<UsageQueryFilter, 'from' | 'to'>): UsageRecord[] {
-    return this.filterRecords({
-      ...filter,
-      sessionGroup,
+  async getSessionRecordsAsync(
+    sessionGroupOrId: string,
+    options?: SessionRecordsQueryOptions,
+  ): Promise<UsageRecord[]> {
+    await this.resolveMetadataForRecords()
+    return this.getSessionRecords(sessionGroupOrId, options)
+  }
+
+  getSessionRecords(sessionGroupOrId: string, options?: SessionRecordsQueryOptions): UsageRecord[] {
+    const base = this.filterRecords({
+      from: options?.from,
+      to: options?.to,
+      subscriptionId: options?.subscriptionId,
+      model: options?.model,
+      status: options?.status,
+      search: options?.search,
       includeUnassigned: true,
-    }).sort((a, b) => b.timestamp - a.timestamp)
+    })
+
+    const matched = base.filter((r) => {
+      if (options?.sessionId) {
+        return r.sessionId === options.sessionId
+      }
+      if (options?.includeChildren) {
+        return this.resolveRootGroup(r) === sessionGroupOrId || r.sessionGroup === sessionGroupOrId
+      }
+      return r.sessionGroup === sessionGroupOrId
+    })
+
+    return matched.sort((a, b) => b.timestamp - a.timestamp)
+  }
+
+  async exportRecordsAsync(format: 'json' | 'csv', filter?: UsageQueryFilter): Promise<string> {
+    await this.resolveMetadataForRecords()
+    return this.exportRecords(format, filter)
   }
 
   exportRecords(format: 'json' | 'csv', filter?: UsageQueryFilter): string {
@@ -1222,6 +1577,13 @@ export class UsageStore {
       'id',
       'sessionGroup',
       'sessionId',
+      'rootSessionId',
+      'parentSessionId',
+      'sessionOrigin',
+      'sessionTitle',
+      'workspaceTitle',
+      'subagentName',
+      'subagentLabel',
       'purpose',
       'subscriptionId',
       'subscriptionName',
@@ -1261,6 +1623,13 @@ export class UsageStore {
         r.id,
         r.sessionGroup,
         r.sessionId ?? '',
+        r.rootSessionId ?? '',
+        r.parentSessionId ?? '',
+        r.sessionOrigin ?? '',
+        r.sessionTitle ?? '',
+        r.workspaceTitle ?? '',
+        r.subagentName ?? '',
+        r.subagentLabel ?? '',
         r.purpose ?? '',
         r.subscriptionId,
         r.subscriptionName,

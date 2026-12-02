@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { OpenDesignLocaleKey } from './locales.ts'
-import { OpenDesignUsageTab } from './OpenDesignUsageTab.tsx'
+import { OpenDesignUsageTab, type SessionOpenTarget } from './OpenDesignUsageTab.tsx'
+
+export type { SessionOpenTarget }
 
 export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses'
 
@@ -98,10 +100,12 @@ interface StatusPayload {
 
 export interface OpenDesignSettingsPanelProps {
   readonly view?: 'summary' | 'page'
+  readonly close?: () => void
   readonly form?: ConfigForm<PluginConfigDraft>
   readonly t: (key: OpenDesignLocaleKey, params?: Record<string, unknown>) => string
   readonly storeCredential: (ref: string, value: string) => Promise<string | undefined>
   readonly removeCredential: (ref: string) => Promise<string | undefined>
+  readonly onOpenSession?: (target: SessionOpenTarget) => void
 }
 
 const DEFAULT_CONFIG: PluginConfigDraft = {
@@ -809,6 +813,14 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           t={t}
           subscriptions={(status?.subscriptions ?? draft.subscriptions).map(s => ({ id: s.id, name: s.name }))}
           models={status?.models ?? []}
+          onOpenSession={
+            props.onOpenSession
+              ? (target) => {
+                  props.close?.()
+                  props.onOpenSession?.(target)
+                }
+              : undefined
+          }
         />
       ) : (
         <>

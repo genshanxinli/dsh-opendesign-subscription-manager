@@ -10,8 +10,10 @@ export { SubscriptionRouter, computePrefixHash, isSubagentRequest, sessionRoutin
 export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts';
 export { OpenDesignLlmAdapter } from './adapter.ts';
 export { PROVIDER_ID } from './protocols/discovery.ts';
+export { SessionMetadataResolver, createSessionMetadataResolver, fallbackWorkspaceTitleFromCwd, } from './session-meta.ts';
+export type { SessionContextMetadata, SessionMetadataHost, SubagentModeKind, } from './session-meta.ts';
 export { UsageStore, calculateCost, parseRemoteBillingUsagePayload } from './usage-store.ts';
-export type { BillingSyncResult, CostBreakdown, CostSource, ModelUsageSummary, RemoteBillingUsageEntry, SessionUsageSummary, SubscriptionQuotaAtCall, SubscriptionUsageSummary, UsageOverviewPayload, UsageQueryFilter, UsageRecord, UsageStatus, UsageTokenMetrics, UsageTotals, } from './usage-store.ts';
+export type { BillingSyncResult, CostBreakdown, CostSource, ModelUsageSummary, RemoteBillingUsageEntry, SessionRecordsQueryOptions, SessionUsageNodeMetrics, SessionUsageSummary, SubagentUsageSummary, SubscriptionQuotaAtCall, SubscriptionUsageSummary, UsageOverviewPayload, UsageQueryFilter, UsageRecord, UsageStatus, UsageTokenMetrics, UsageTotals, } from './usage-store.ts';
 export declare const name = "opendesign-subscriptions";
 export declare const inject: string[];
 export declare function apply(ctx: Context, config: Config): void;

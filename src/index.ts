@@ -11,6 +11,7 @@ import { registerHttpApi } from './http-api.ts'
 import { PROVIDER_ID } from './protocols/discovery.ts'
 import type { AttachmentStoreLike } from './protocols/images.ts'
 import { UsageStore } from './usage-store.ts'
+import { createSessionMetadataResolver } from './session-meta.ts'
 
 export { Config, DEFAULT_MAX_CONCURRENCY, DEFAULT_OPENDESIGN_MODELS, resolveSubscriptionMaxConcurrency } from './config.ts'
 export {
@@ -33,6 +34,16 @@ export { SubscriptionRouter, computePrefixHash, isSubagentRequest, sessionRoutin
 export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts'
 export { OpenDesignLlmAdapter } from './adapter.ts'
 export { PROVIDER_ID } from './protocols/discovery.ts'
+export {
+  SessionMetadataResolver,
+  createSessionMetadataResolver,
+  fallbackWorkspaceTitleFromCwd,
+} from './session-meta.ts'
+export type {
+  SessionContextMetadata,
+  SessionMetadataHost,
+  SubagentModeKind,
+} from './session-meta.ts'
 export { UsageStore, calculateCost, parseRemoteBillingUsagePayload } from './usage-store.ts'
 export type {
   BillingSyncResult,
@@ -40,7 +51,10 @@ export type {
   CostSource,
   ModelUsageSummary,
   RemoteBillingUsageEntry,
+  SessionRecordsQueryOptions,
+  SessionUsageNodeMetrics,
   SessionUsageSummary,
+  SubagentUsageSummary,
   SubscriptionQuotaAtCall,
   SubscriptionUsageSummary,
   UsageOverviewPayload,
@@ -102,8 +116,11 @@ export function apply(ctx: Context, config: Config): void {
 
   const quotaManager = new QuotaManager({ resolveSecret })
   const router = new SubscriptionRouter({ quotaManager })
+  const sessionMeta = createSessionMetadataResolver(ctx)
   const usageStore = new UsageStore({
     getOptions,
+    resolveSessionMetadata: sessionId => sessionMeta.resolveAsync(sessionId),
+    resolveSessionMetadataSync: sessionId => sessionMeta.resolveSync(sessionId),
     onLog: (level, message) => {
       if (level === 'warn') ctx.logger.warn(`[opendesign] ${message}`)
       else ctx.logger.info(`[opendesign] ${message}`)
@@ -119,6 +136,7 @@ export function apply(ctx: Context, config: Config): void {
     quotaManager,
     router,
     usageStore,
+    resolveSessionContext: sessionId => sessionMeta.resolveSync(sessionId),
     getAttachments: () => ctx.get('attachments') as AttachmentStoreLike | undefined,
     mapHostPath: (hostPath: string) => {
       const fs = ctx.get('fs') as { processPathFromHostPath?(hostPath: string): string | undefined } | undefined
