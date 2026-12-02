@@ -1,9 +1,20 @@
 import { createHash } from 'node:crypto'
 import type { GenerateOptions, TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { PluginOptions, SubscriptionConfigEntry } from './config.ts'
+import { resolveSubscriptionMaxConcurrency, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
 import type { QuotaManager, QuotaSnapshot } from './quota.ts'
 
-export type SelectionReason = 'cache-hit' | 'weighted-quota' | 'failover-fallback'
+export type SelectionReason = 'cache-hit' | 'weighted-quota' | 'subagent-priority' | 'failover-fallback'
+
+const SUBAGENT_PURPOSE_RE = /(?:sub[-_]?agent|child[-_]?agent|delegate|worker|spawn|background|auxiliary|helper|agent[-_]?task)/i
+
+export function isSubagentRequest(
+  request: Pick<GenerateOptions<string>, 'purpose' | 'sessionId'>,
+  hasActiveSiblingForSession = false,
+): boolean {
+  if (hasActiveSiblingForSession) return true
+  const purpose = typeof request.purpose === 'string' ? request.purpose.trim() : ''
+  return purpose !== '' && SUBAGENT_PURPOSE_RE.test(purpose)
+}
 
 export interface AffinityEntry {
   readonly key: string
@@ -19,6 +30,7 @@ export interface AffinityEntry {
 export interface SubscriptionRuntimeStats {
   readonly subscriptionId: string
   requests: number
+  activeRequests: number
   failures: number
   consecutiveFailures: number
   cooldownUntil: number
@@ -33,8 +45,11 @@ export interface RoutingCandidateInfo {
   readonly subscription: SubscriptionConfigEntry
   readonly quota: QuotaSnapshot
   readonly effectiveWeight: number
+  readonly dispatchPriority: number
   readonly inCooldown: boolean
   readonly cooldownRemainingMs: number
+  readonly activeConcurrency: number
+  readonly maxConcurrency: number
 }
 
 export interface SelectionResult {
@@ -100,6 +115,8 @@ export class SubscriptionRouter {
   private readonly random: () => number
   private readonly affinity = new Map<string, AffinityEntry>()
   private readonly stats = new Map<string, SubscriptionRuntimeStats>()
+  private readonly activeSessions = new Map<string, number>()
+  private readonly capacityWaiters = new Set<() => void>()
 
   constructor(options: SubscriptionRouterOptions) {
     this.quotaManager = options.quotaManager
@@ -113,6 +130,7 @@ export class SubscriptionRouter {
       entry = {
         subscriptionId,
         requests: 0,
+        activeRequests: 0,
         failures: 0,
         consecutiveFailures: 0,
         cooldownUntil: 0,
@@ -140,6 +158,71 @@ export class SubscriptionRouter {
     return count
   }
 
+  activeConcurrencyFor(subscriptionId: string): number {
+    return this.getStats(subscriptionId).activeRequests
+  }
+
+  beginRequest(subscriptionId: string, sessionId?: string): number {
+    const stat = this.getStats(subscriptionId)
+    stat.activeRequests += 1
+    if (sessionId) {
+      this.activeSessions.set(sessionId, (this.activeSessions.get(sessionId) ?? 0) + 1)
+    }
+    return stat.activeRequests
+  }
+
+  endRequest(subscriptionId: string, sessionId?: string): number {
+    const stat = this.getStats(subscriptionId)
+    stat.activeRequests = Math.max(0, stat.activeRequests - 1)
+    if (sessionId) {
+      const next = (this.activeSessions.get(sessionId) ?? 0) - 1
+      if (next <= 0) this.activeSessions.delete(sessionId)
+      else this.activeSessions.set(sessionId, next)
+    }
+    for (const wake of Array.from(this.capacityWaiters)) {
+      wake()
+    }
+    return stat.activeRequests
+  }
+
+  hasAvailableCapacity(options: PluginOptions, excludeIds?: ReadonlySet<string>): boolean {
+    const candidates = this.evaluateCandidates(options, excludeIds)
+    const healthy = candidates.filter(c => !c.inCooldown && c.effectiveWeight > 0)
+    if (healthy.length === 0) return true
+    return healthy.some(c => c.activeConcurrency < c.maxConcurrency)
+  }
+
+  waitForAvailableCapacity(
+    options: PluginOptions,
+    excludeIds: ReadonlySet<string> | undefined,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (this.hasAvailableCapacity(options, excludeIds)) return Promise.resolve(true)
+    if (signal?.aborted) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const finish = (available: boolean): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.capacityWaiters.delete(onSlotFreed)
+        signal?.removeEventListener('abort', onAbort)
+        resolve(available)
+      }
+      const onSlotFreed = (): void => {
+        if (this.hasAvailableCapacity(options, excludeIds)) {
+          finish(true)
+        }
+      }
+      const onAbort = (): void => finish(false)
+      const timer = setTimeout(() => finish(this.hasAvailableCapacity(options, excludeIds)), Math.max(0, timeoutMs))
+      timer.unref?.()
+      this.capacityWaiters.add(onSlotFreed)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
   private pruneExpiredAffinity(now: number): void {
     for (const [key, entry] of this.affinity) {
       if (entry.expiresAt <= now) this.affinity.delete(key)
@@ -157,18 +240,25 @@ export class SubscriptionRouter {
         const inCooldown = cooldownRemainingMs > 0
         const ratio = quota.status === 'ok' ? quota.remainingRatio : 1
         const effectiveWeight = inCooldown || ratio <= 0 ? 0 : Math.max(0, sub.weight) * ratio
+        const maxConcurrency = resolveSubscriptionMaxConcurrency(sub)
+        const freeSlots = Math.max(0, maxConcurrency - stat.activeRequests)
+        const freeRatio = maxConcurrency > 0 ? freeSlots / maxConcurrency : 0
+        const dispatchPriority = effectiveWeight * freeRatio
         return {
           subscription: sub,
           quota,
           effectiveWeight,
+          dispatchPriority,
           inCooldown,
           cooldownRemainingMs,
+          activeConcurrency: stat.activeRequests,
+          maxConcurrency,
         }
       })
   }
 
   selectSubscription(
-    request: Pick<GenerateOptions, 'sessionId' | 'model' | 'system' | 'messages'>,
+    request: Pick<GenerateOptions<string>, 'sessionId' | 'model' | 'system' | 'messages' | 'purpose'>,
     options: PluginOptions,
     excludeIds?: ReadonlySet<string>,
   ): SelectionResult | undefined {
@@ -179,11 +269,43 @@ export class SubscriptionRouter {
     const candidates = this.evaluateCandidates(options, excludeIds)
     if (candidates.length === 0) return undefined
 
-    // 1. Cache-first affinity check: highest priority to maximize KV cache hits and minimize token cost.
+    const weighted = candidates.filter(c => c.effectiveWeight > 0)
+    const availableWeighted = weighted.filter(c => c.activeConcurrency < c.maxConcurrency)
+
+    const sessionIdStr = request.sessionId ? String(request.sessionId) : undefined
+    const hasActiveSibling = Boolean(sessionIdStr && (this.activeSessions.get(sessionIdStr) ?? 0) > 0)
+    const subagentPriorityEnabled = options.subagentPriorityDispatch !== false
+    const isSubagent = subagentPriorityEnabled && isSubagentRequest(request, hasActiveSibling)
+
+    // 0. Subagent priority dispatch: strictly prefer non-full subscriptions ranked by remaining quota * spare concurrency.
+    if (isSubagent && weighted.length > 0) {
+      const pool = availableWeighted.length > 0 ? [...availableWeighted] : [...weighted]
+      pool.sort((a, b) => {
+        if (b.dispatchPriority !== a.dispatchPriority) return b.dispatchPriority - a.dispatchPriority
+        const utilA = a.maxConcurrency > 0 ? a.activeConcurrency / a.maxConcurrency : 1
+        const utilB = b.maxConcurrency > 0 ? b.activeConcurrency / b.maxConcurrency : 1
+        if (utilA !== utilB) return utilA - utilB
+        return b.effectiveWeight - a.effectiveWeight
+      })
+      const chosen = pool[0]!
+      return {
+        subscription: chosen.subscription,
+        reason: 'subagent-priority',
+        sessionKey,
+        prefixHash,
+        effectiveWeight: chosen.effectiveWeight,
+      }
+    }
+
+    // 1. Cache-first affinity check: highest priority to maximize KV cache hits and minimize token cost,
+    // while overflowing to non-full subscriptions if the pinned subscription is already at capacity.
     const pinned = this.affinity.get(sessionKey)
     if (pinned && pinned.expiresAt > now && pinned.prefixHash === prefixHash && !excludeIds?.has(pinned.subscriptionId)) {
       const pinnedCandidate = candidates.find(c => c.subscription.id === pinned.subscriptionId)
-      if (pinnedCandidate && !pinnedCandidate.inCooldown && pinnedCandidate.effectiveWeight > 0) {
+      const pinnedHasCapacity = pinnedCandidate
+        ? pinnedCandidate.activeConcurrency < pinnedCandidate.maxConcurrency || availableWeighted.length === 0
+        : false
+      if (pinnedCandidate && !pinnedCandidate.inCooldown && pinnedCandidate.effectiveWeight > 0 && pinnedHasCapacity) {
         return {
           subscription: pinnedCandidate.subscription,
           reason: 'cache-hit',
@@ -194,14 +316,18 @@ export class SubscriptionRouter {
       }
     }
 
-    // 2. Quota-weighted selection among healthy, non-exhausted subscriptions.
-    const weighted = candidates.filter(c => c.effectiveWeight > 0)
-    if (weighted.length > 0) {
-      const totalWeight = weighted.reduce((sum, item) => sum + item.effectiveWeight, 0)
+    // 2. Quota-weighted selection among healthy, non-exhausted subscriptions,
+    // preferring non-full subscriptions and scaling weight by remaining concurrency headroom.
+    const weightedPool = availableWeighted.length > 0 ? availableWeighted : weighted
+    if (weightedPool.length > 0) {
+      const useDispatchPriority = availableWeighted.length > 0
+      const scoreOf = (item: RoutingCandidateInfo): number =>
+        useDispatchPriority ? item.dispatchPriority : item.effectiveWeight
+      const totalWeight = weightedPool.reduce((sum, item) => sum + scoreOf(item), 0)
       let threshold = this.random() * totalWeight
-      let chosen = weighted[weighted.length - 1]!
-      for (const candidate of weighted) {
-        threshold -= candidate.effectiveWeight
+      let chosen = weightedPool[weightedPool.length - 1]!
+      for (const candidate of weightedPool) {
+        threshold -= scoreOf(candidate)
         if (threshold <= 0) {
           chosen = candidate
           break

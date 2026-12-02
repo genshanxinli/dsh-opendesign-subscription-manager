@@ -163,4 +163,77 @@ describe('SubscriptionRouter', () => {
     const h = computePrefixHash(req1)
     assert.notEqual(sessionRoutingKey(req1, h), sessionRoutingKey(req2, h))
   })
+
+  it('tracks active concurrency and routes away from subscriptions at maxConcurrency', () => {
+    const quota = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: quota, random: () => 0.01 })
+    const subA: SubscriptionConfigEntry = { ...makeSub('sub-a', 100), maxConcurrency: 2 }
+    const subB: SubscriptionConfigEntry = { ...makeSub('sub-b', 100), maxConcurrency: 10 }
+    const opts = makeOptions([subA, subB])
+
+    assert.equal(router.activeConcurrencyFor('sub-a'), 0)
+    router.beginRequest('sub-a')
+    router.beginRequest('sub-a')
+    assert.equal(router.activeConcurrencyFor('sub-a'), 2)
+
+    const candidates = router.evaluateCandidates(opts)
+    assert.equal(candidates.find(c => c.subscription.id === 'sub-a')?.activeConcurrency, 2)
+    assert.equal(candidates.find(c => c.subscription.id === 'sub-a')?.maxConcurrency, 2)
+    assert.equal(candidates.find(c => c.subscription.id === 'sub-b')?.maxConcurrency, 10)
+
+    // sub-a is at capacity (2/2), so even with random=0.01 it routes to sub-b
+    const sel = router.selectSubscription(makeRequest('s-conc', 'hello'), opts)!
+    assert.equal(sel.subscription.id, 'sub-b')
+
+    router.endRequest('sub-a')
+    assert.equal(router.activeConcurrencyFor('sub-a'), 1)
+    router.endRequest('sub-a')
+    router.endRequest('sub-a')
+    assert.equal(router.activeConcurrencyFor('sub-a'), 0)
+  })
+
+  it('dispatches subagent requests by priority (remaining quota * spare concurrency) instead of piling on parent sub', () => {
+    const quota = new QuotaManager({ resolveSecret: async () => undefined })
+    // sub-a has slightly higher quota (85%) than sub-b (80%), both maxConcurrency=10
+    quota.setSnapshot({ subscriptionId: 'sub-a', status: 'ok', remainingRatio: 0.85, source: 'remote' })
+    quota.setSnapshot({ subscriptionId: 'sub-b', status: 'ok', remainingRatio: 0.80, source: 'remote' })
+
+    // Force random=0.01 (which would normally favor sub-a)
+    const router = new SubscriptionRouter({ quotaManager: quota, random: () => 0.01 })
+    const opts = makeOptions([makeSub('sub-a', 100), makeSub('sub-b', 100)])
+
+    // Parent session is pinned to sub-a and currently in-flight, plus sub-a already has 6/10 active requests
+    const parentReq = makeRequest('sess-parent', 'main task')
+    router.recordSuccess('sub-a', sessionRoutingKey(parentReq, computePrefixHash(parentReq)), parentReq.model, computePrefixHash(parentReq), opts)
+    for (let i = 0; i < 6; i += 1) {
+      router.beginRequest('sub-a', i === 0 ? 'sess-parent' : `other-${i}`)
+    }
+
+    // Subagent with explicit purpose='subagent' picks sub-b (priority 80 * 1.0 = 80 > sub-a 85 * 0.4 = 34)
+    const subagentReq: GenerateOptions = { ...makeRequest('sess-child-1', 'subtask'), purpose: 'subagent' as GenerateOptions['purpose'] }
+    const sel1 = router.selectSubscription(subagentReq, opts)!
+    assert.equal(sel1.subscription.id, 'sub-b')
+    assert.equal(sel1.reason, 'subagent-priority')
+
+    // Parallel subagent sharing parent sessionId while parent is in-flight also spreads to sub-b
+    const siblingSubagent = makeRequest('sess-parent', 'main task')
+    const sel2 = router.selectSubscription(siblingSubagent, opts)!
+    assert.equal(sel2.subscription.id, 'sub-b')
+    assert.equal(sel2.reason, 'subagent-priority')
+  })
+
+  it('wakes up waiting requests as soon as a concurrency slot is released', async () => {
+    const quota = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: quota })
+    const opts = makeOptions([{ ...makeSub('sub-a', 100), maxConcurrency: 1 }])
+
+    router.beginRequest('sub-a', 's1')
+    assert.equal(router.hasAvailableCapacity(opts), false)
+
+    const waitPromise = router.waitForAvailableCapacity(opts, undefined, 2000)
+    setTimeout(() => router.endRequest('sub-a', 's1'), 20)
+    const becameAvailable = await waitPromise
+    assert.equal(becameAvailable, true)
+    assert.equal(router.hasAvailableCapacity(opts), true)
+  })
 })

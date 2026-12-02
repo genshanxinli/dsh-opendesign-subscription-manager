@@ -7,6 +7,7 @@ import { formatSessionCookieHeader } from './quota.ts'
 import { normalizeBaseUrl } from './config.ts'
 import type { SelectionReason } from './router.ts'
 import type { UpstreamCostMeta } from './protocols/sse.ts'
+import type { SessionContextMetadata } from './session-meta.ts'
 
 export type CostSource = 'reconciled' | 'actual' | 'estimated' | 'unknown'
 export type UsageStatus = 'success' | 'error' | 'aborted'
@@ -54,6 +55,16 @@ export interface UsageRecord {
   readonly sessionId?: string
   readonly sessionGroup: string
   readonly isUnassignedSession: boolean
+  readonly parentSessionId?: string
+  readonly rootSessionId?: string
+  readonly sessionOrigin?: string
+  readonly delegationDepth?: number
+  readonly subagentName?: string
+  readonly subagentLabel?: string
+  readonly subagentMode?: string
+  readonly sessionTitle?: string
+  readonly workspaceId?: string
+  readonly workspaceTitle?: string
   readonly purpose?: string
   readonly providerRequestId?: string
   readonly subscriptionId: string
@@ -91,11 +102,7 @@ export interface RemoteBillingUsageEntry {
   readonly unitPrices?: ModelPricing
 }
 
-export interface SessionUsageSummary {
-  readonly sessionGroup: string
-  readonly sessionId?: string
-  readonly isUnassignedSession: boolean
-  readonly purpose?: string
+export interface SessionUsageNodeMetrics {
   readonly firstSeenAt: number
   readonly lastSeenAt: number
   readonly requests: number
@@ -118,6 +125,33 @@ export interface SessionUsageSummary {
   readonly actualCost: number
   readonly estimatedCost: number
   readonly currency: string
+}
+
+export interface SubagentUsageSummary extends SessionUsageNodeMetrics {
+  readonly sessionId: string
+  readonly sessionGroup: string
+  readonly parentSessionId?: string
+  readonly rootSessionId?: string
+  readonly delegationDepth?: number
+  readonly subagentName?: string
+  readonly subagentLabel?: string
+  readonly subagentMode?: string
+  readonly sessionTitle?: string
+  readonly canOpen: boolean
+}
+
+export interface SessionUsageSummary extends SessionUsageNodeMetrics {
+  readonly sessionGroup: string
+  readonly sessionId?: string
+  readonly rootSessionId?: string
+  readonly isUnassignedSession: boolean
+  readonly purpose?: string
+  readonly sessionTitle?: string
+  readonly workspaceId?: string
+  readonly workspaceTitle?: string
+  readonly canOpen: boolean
+  readonly own: SessionUsageNodeMetrics
+  readonly children: readonly SubagentUsageSummary[]
 }
 
 export interface SubscriptionUsageSummary {
@@ -220,6 +254,16 @@ export interface UsageStoreOptions {
   logFilePath?: string
   now?: () => number
   onLog?: (level: 'info' | 'warn', message: string) => void
+  resolveSessionMetadata?: (
+    sessionId: string,
+  ) => Promise<SessionContextMetadata | undefined> | SessionContextMetadata | undefined
+  resolveSessionMetadataSync?: (sessionId: string) => SessionContextMetadata | undefined
+}
+
+export interface SessionRecordsQueryOptions
+  extends Pick<UsageQueryFilter, 'from' | 'to' | 'subscriptionId' | 'model' | 'status' | 'search'> {
+  readonly sessionId?: string
+  readonly includeChildren?: boolean
 }
 
 const MS_PER_DAY = 86_400_000

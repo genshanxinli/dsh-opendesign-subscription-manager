@@ -21,6 +21,8 @@ export interface ModelConfigEntry {
   pricing?: ModelPricing
 }
 
+export const DEFAULT_MAX_CONCURRENCY = 10
+
 export interface SubscriptionConfigEntry {
   id: string
   name: string
@@ -29,6 +31,7 @@ export interface SubscriptionConfigEntry {
   baseUrl?: string
   protocol?: ProtocolKind
   weight: number
+  maxConcurrency?: number
   workspaceId?: string
   sessionTokenRef?: string
   quotaUrl?: string
@@ -45,6 +48,7 @@ export interface PluginOptions {
   cooldownBaseMs: number
   cooldownMaxMs: number
   quotaPollIntervalMs: number
+  subagentPriorityDispatch?: boolean
   usageTrackingEnabled?: boolean
   usageLogDir?: string
   usageRetentionDays?: number
@@ -86,6 +90,7 @@ const SubscriptionConfigSchema = z.object({
   baseUrl: z.string(),
   protocol: ProtocolSchema,
   weight: z.number().min(0).max(10000).default(100),
+  maxConcurrency: z.number().min(1).max(1000),
   workspaceId: z.string(),
   sessionTokenRef: z.string(),
   quotaUrl: z.string(),
@@ -135,6 +140,7 @@ export const Config = z.object({
   cooldownBaseMs: z.number().min(1000).default(60_000).volatile(),
   cooldownMaxMs: z.number().min(5000).default(900_000).volatile(),
   quotaPollIntervalMs: z.number().min(10_000).default(120_000).volatile(),
+  subagentPriorityDispatch: z.boolean().default(true).volatile(),
   usageTrackingEnabled: z.boolean().default(true).volatile(),
   usageLogDir: z.string().default('').volatile(),
   usageRetentionDays: z.number().min(0).default(30).volatile(),
@@ -161,6 +167,7 @@ export function readPluginOptions(config: Config | PluginOptions): PluginOptions
     cooldownBaseMs: unwrapVolatile(c.cooldownBaseMs as number),
     cooldownMaxMs: unwrapVolatile(c.cooldownMaxMs as number),
     quotaPollIntervalMs: unwrapVolatile(c.quotaPollIntervalMs as number),
+    subagentPriorityDispatch: unwrapVolatile(c.subagentPriorityDispatch as boolean) ?? true,
     usageTrackingEnabled: unwrapVolatile(c.usageTrackingEnabled as boolean) ?? true,
     usageLogDir: unwrapVolatile(c.usageLogDir as string) ?? '',
     usageRetentionDays: unwrapVolatile(c.usageRetentionDays as number) ?? 30,
@@ -176,6 +183,14 @@ export function normalizeBaseUrl(url: string): string {
 
 export function resolveSubscriptionBaseUrl(sub: SubscriptionConfigEntry, options: PluginOptions): string {
   return normalizeBaseUrl(sub.baseUrl?.trim() ? sub.baseUrl : options.defaultBaseUrl)
+}
+
+export function resolveSubscriptionMaxConcurrency(sub: Pick<SubscriptionConfigEntry, 'maxConcurrency'>): number {
+  const raw = sub.maxConcurrency
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) {
+    return Math.min(1000, Math.floor(raw))
+  }
+  return DEFAULT_MAX_CONCURRENCY
 }
 
 export function resolveProtocolForRequest(

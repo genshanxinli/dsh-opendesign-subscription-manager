@@ -12,7 +12,7 @@ import { PROVIDER_ID } from './protocols/discovery.ts'
 import type { AttachmentStoreLike } from './protocols/images.ts'
 import { UsageStore } from './usage-store.ts'
 
-export { Config, DEFAULT_OPENDESIGN_MODELS } from './config.ts'
+export { Config, DEFAULT_MAX_CONCURRENCY, DEFAULT_OPENDESIGN_MODELS, resolveSubscriptionMaxConcurrency } from './config.ts'
 export {
   CONFIG_EXPORT_FORMAT,
   CONFIG_EXPORT_VERSION,
@@ -29,7 +29,7 @@ export type {
 } from './config.ts'
 export { QuotaManager, parseRemoteQuotaPayload } from './quota.ts'
 export type { QuotaSnapshot, QuotaStatus } from './quota.ts'
-export { SubscriptionRouter, computePrefixHash, sessionRoutingKey } from './router.ts'
+export { SubscriptionRouter, computePrefixHash, isSubagentRequest, sessionRoutingKey } from './router.ts'
 export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts'
 export { OpenDesignLlmAdapter } from './adapter.ts'
 export { PROVIDER_ID } from './protocols/discovery.ts'

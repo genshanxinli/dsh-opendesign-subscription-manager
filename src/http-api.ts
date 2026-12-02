@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
-import { normalizeBaseUrl, resolveSubscriptionBaseUrl, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
+import { normalizeBaseUrl, resolveSubscriptionBaseUrl, resolveSubscriptionMaxConcurrency, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
 import { buildConfigExportBundle, parseConfigImportBundle } from './config-transfer.ts'
 import { QuotaManager, type QuotaSnapshot } from './quota.ts'
 import { discoverWorkspaces, parseQuotaImportInput } from './quota-import.ts'
@@ -28,6 +28,8 @@ export interface SubscriptionStatusView {
   readonly inCooldown: boolean
   readonly cooldownRemainingMs: number
   readonly pinnedSessions: number
+  readonly activeConcurrency: number
+  readonly maxConcurrency: number
   readonly stats: {
     readonly requests: number
     readonly failures: number
@@ -163,6 +165,8 @@ export async function buildStatusPayload(deps: HttpApiDeps): Promise<OpenDesignS
         inCooldown: candidate?.inCooldown ?? false,
         cooldownRemainingMs: candidate?.cooldownRemainingMs ?? 0,
         pinnedSessions: deps.router.activeAffinityCountFor(sub.id),
+        activeConcurrency: deps.router.activeConcurrencyFor(sub.id),
+        maxConcurrency: resolveSubscriptionMaxConcurrency(sub),
         stats: {
           requests: stat.requests,
           failures: stat.failures,

@@ -24,6 +24,8 @@ export interface SubscriptionStatusView {
     readonly inCooldown: boolean;
     readonly cooldownRemainingMs: number;
     readonly pinnedSessions: number;
+    readonly activeConcurrency: number;
+    readonly maxConcurrency: number;
     readonly stats: {
         readonly requests: number;
         readonly failures: number;

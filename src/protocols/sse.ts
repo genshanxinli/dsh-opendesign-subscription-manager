@@ -249,6 +249,7 @@ const DEFAULT_NETWORK_RESET_RETRY_DELAY_MS = 1000
 
 const PROBE_DELAY_RE = /next\s+probe\s*\+\s*(\d+(?:\.\d+)?)\s*(ms|s)\b/i
 const PROXY_TRANSIENT_RE = /\b(?:acp-proxy|upstream-reset|upstream\s+reset|circuit\s+open|bad\s+gateway|gateway\s+timeout)\b/i
+const CONCURRENCY_TRANSIENT_RE = /(?:concurren|parallel|too\s+many\s+(?:active|in-?flight|concurrent)\s+(?:requests|sessions))/i
 const NETWORK_RESET_RE = /\b(?:fetch\s+failed|econnreset|etimedout|epipe|socket\s+hang\s+up|other\s+side\s+closed|connection\s+reset)\b/i
 
 /**
@@ -270,6 +271,13 @@ export function extractTransientRetryDelayMs(error: unknown): number | undefined
       }
     }
     const status = error.failure.status
+    if (status === 429 && CONCURRENCY_TRANSIENT_RE.test(msg)) {
+      const retryAfter = error.failure.providerRetryAfterMs
+      if (retryAfter !== undefined && retryAfter > 0 && retryAfter <= MAX_TRANSIENT_RETRY_DELAY_MS) {
+        return Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, Math.max(300, retryAfter + 100))
+      }
+      return 1500
+    }
     if (status === 502 || status === 503 || status === 504) {
       const retryAfter = error.failure.providerRetryAfterMs
       if (retryAfter !== undefined && retryAfter > 0 && retryAfter <= MAX_TRANSIENT_RETRY_DELAY_MS) {

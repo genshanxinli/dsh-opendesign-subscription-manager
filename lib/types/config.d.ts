@@ -17,6 +17,7 @@ export interface ModelConfigEntry {
     reasoningEfforts?: string[];
     pricing?: ModelPricing;
 }
+export declare const DEFAULT_MAX_CONCURRENCY = 10;
 export interface SubscriptionConfigEntry {
     id: string;
     name: string;
@@ -25,6 +26,7 @@ export interface SubscriptionConfigEntry {
     baseUrl?: string;
     protocol?: ProtocolKind;
     weight: number;
+    maxConcurrency?: number;
     workspaceId?: string;
     sessionTokenRef?: string;
     quotaUrl?: string;
@@ -40,6 +42,7 @@ export interface PluginOptions {
     cooldownBaseMs: number;
     cooldownMaxMs: number;
     quotaPollIntervalMs: number;
+    subagentPriorityDispatch?: boolean;
     usageTrackingEnabled?: boolean;
     usageLogDir?: string;
     usageRetentionDays?: number;
@@ -57,4 +60,5 @@ export declare const Config: z<Config>;
 export declare function readPluginOptions(config: Config | PluginOptions): PluginOptions;
 export declare function normalizeBaseUrl(url: string): string;
 export declare function resolveSubscriptionBaseUrl(sub: SubscriptionConfigEntry, options: PluginOptions): string;
+export declare function resolveSubscriptionMaxConcurrency(sub: Pick<SubscriptionConfigEntry, 'maxConcurrency'>): number;
 export declare function resolveProtocolForRequest(sub: SubscriptionConfigEntry, modelId: string, options: PluginOptions): ProtocolKind;

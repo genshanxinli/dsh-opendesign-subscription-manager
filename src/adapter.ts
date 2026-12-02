@@ -357,6 +357,14 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         throw new LlmError('Request aborted', 'ABORTED')
       }
 
+      if (!this.deps.router.hasAvailableCapacity(pluginOptions, excluded)) {
+        this.deps.onLog?.('info', 'All healthy OpenDesign subscriptions are at max concurrency; waiting for a free slot')
+        await this.deps.router.waitForAvailableCapacity(pluginOptions, excluded, 15_000, options.signal)
+        if (options.signal?.aborted) {
+          throw new LlmError('Request aborted', 'ABORTED')
+        }
+      }
+
       const selection = this.deps.router.selectSubscription(options, pluginOptions, excluded)
       if (!selection) {
         const retryDelayMs = transientRetriesUsed < maxTransientRetries
@@ -491,6 +499,8 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         }
       }
 
+      const activeSessionId = options.sessionId ? String(options.sessionId) : undefined
+      this.deps.router.beginRequest(subscription.id, activeSessionId)
       try {
         for await (const chunk of this.streamProtocol(
           protocol,
@@ -555,6 +565,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         }
         throw error
       } finally {
+        this.deps.router.endRequest(subscription.id, activeSessionId)
         if (!recorded && !finishedOk) {
           emitUsageRecord('aborted', undefined, 'Stream cancelled by caller')
         }

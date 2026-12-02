@@ -16,6 +16,7 @@ export declare const zh: {
     readonly quotaApiBaseUrl: "OpenDesign 额度 API 域名";
     readonly cacheTtlSec: "缓存亲和 TTL（秒）";
     readonly quotaPollSec: "额度轮询间隔（秒）";
+    readonly subagentPriorityDispatch: "子智能体按优先级派发（剩余额度 + 未满载优先）";
     readonly subscriptionsTitle: "订阅列表";
     readonly noSubscriptions: "暂未添加任何 OpenDesign 订阅，点击上方「添加订阅」添加 API Key。";
     readonly enabled: "启用";
@@ -54,6 +55,10 @@ export declare const zh: {
     readonly testing: "测试中…";
     readonly deleteSub: "删除";
     readonly pinnedSessions: "缓存粘性会话";
+    readonly sessionConcurrency: "会话并行数";
+    readonly maxConcurrency: "最大会话并行数";
+    readonly expandConfig: "展开配置";
+    readonly collapseConfig: "收起配置";
     readonly cacheHitRate: "缓存命中率";
     readonly requestsCount: "请求 / 失败";
     readonly modelsTitle: "统一 OpenDesign 模型列表";

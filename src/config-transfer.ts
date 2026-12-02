@@ -191,6 +191,10 @@ export function parseConfigImportBundle(
 
     const weightRaw = finiteNumber(item.weight)
     const weight = weightRaw !== undefined ? Math.min(10000, Math.max(0, weightRaw)) : 100
+    const maxConcurrencyRaw = finiteNumber(item.maxConcurrency)
+    const maxConcurrency = maxConcurrencyRaw !== undefined
+      ? Math.min(1000, Math.max(1, Math.floor(maxConcurrencyRaw)))
+      : undefined
     const protocol = sanitizeProtocol(item.protocol)
     const models = sanitizeModels(item.models)
 
@@ -200,6 +204,7 @@ export function parseConfigImportBundle(
       enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
       apiKeyRef,
       weight,
+      ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
       ...(nonEmptyString(item.baseUrl) ? { baseUrl: nonEmptyString(item.baseUrl)! } : {}),
       ...(protocol ? { protocol } : {}),
       ...(nonEmptyString(item.workspaceId) ? { workspaceId: nonEmptyString(item.workspaceId)! } : {}),
@@ -223,6 +228,11 @@ export function parseConfigImportBundle(
     cooldownBaseMs: Math.max(1000, finiteNumber(rawConfig.cooldownBaseMs) ?? fallbackDefaults?.cooldownBaseMs ?? 60_000),
     cooldownMaxMs: Math.max(5000, finiteNumber(rawConfig.cooldownMaxMs) ?? fallbackDefaults?.cooldownMaxMs ?? 900_000),
     quotaPollIntervalMs: Math.max(10_000, finiteNumber(rawConfig.quotaPollIntervalMs) ?? fallbackDefaults?.quotaPollIntervalMs ?? 120_000),
+    ...(typeof rawConfig.subagentPriorityDispatch === 'boolean'
+      ? { subagentPriorityDispatch: rawConfig.subagentPriorityDispatch }
+      : fallbackDefaults?.subagentPriorityDispatch !== undefined
+        ? { subagentPriorityDispatch: fallbackDefaults.subagentPriorityDispatch }
+        : {}),
     usageTrackingEnabled: typeof rawConfig.usageTrackingEnabled === 'boolean'
       ? rawConfig.usageTrackingEnabled
       : (fallbackDefaults?.usageTrackingEnabled ?? true),

@@ -9,6 +9,7 @@ export interface SubscriptionConfigDraft {
     baseUrl?: string;
     protocol?: ProtocolKind;
     weight: number;
+    maxConcurrency?: number;
     workspaceId?: string;
     sessionTokenRef?: string;
     quotaUrl?: string;
@@ -23,6 +24,7 @@ export interface PluginConfigDraft {
     cooldownBaseMs: number;
     cooldownMaxMs: number;
     quotaPollIntervalMs: number;
+    subagentPriorityDispatch: boolean;
     usageTrackingEnabled: boolean;
     usageLogDir: string;
     usageRetentionDays: number;

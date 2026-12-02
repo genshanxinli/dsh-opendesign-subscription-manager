@@ -1,12 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { Config } from './config.ts';
-export { Config, DEFAULT_OPENDESIGN_MODELS } from './config.ts';
+export { Config, DEFAULT_MAX_CONCURRENCY, DEFAULT_OPENDESIGN_MODELS, resolveSubscriptionMaxConcurrency } from './config.ts';
 export { CONFIG_EXPORT_FORMAT, CONFIG_EXPORT_VERSION, buildConfigExportBundle, parseConfigImportBundle, } from './config-transfer.ts';
 export type { ExportedConfigBundle, ParsedConfigImport } from './config-transfer.ts';
 export type { ModelConfigEntry, ModelPricing, PluginOptions, ProtocolKind, SubscriptionConfigEntry, } from './config.ts';
 export { QuotaManager, parseRemoteQuotaPayload } from './quota.ts';
 export type { QuotaSnapshot, QuotaStatus } from './quota.ts';
-export { SubscriptionRouter, computePrefixHash, sessionRoutingKey } from './router.ts';
+export { SubscriptionRouter, computePrefixHash, isSubagentRequest, sessionRoutingKey } from './router.ts';
 export type { AffinityEntry, RoutingCandidateInfo, SelectionReason, SelectionResult, SubscriptionRuntimeStats } from './router.ts';
 export { OpenDesignLlmAdapter } from './adapter.ts';
 export { PROVIDER_ID } from './protocols/discovery.ts';

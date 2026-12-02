@@ -13,6 +13,7 @@ export interface SubscriptionConfigDraft {
   baseUrl?: string
   protocol?: ProtocolKind
   weight: number
+  maxConcurrency?: number
   workspaceId?: string
   sessionTokenRef?: string
   quotaUrl?: string
@@ -28,6 +29,7 @@ export interface PluginConfigDraft {
   cooldownBaseMs: number
   cooldownMaxMs: number
   quotaPollIntervalMs: number
+  subagentPriorityDispatch: boolean
   usageTrackingEnabled: boolean
   usageLogDir: string
   usageRetentionDays: number
@@ -71,6 +73,8 @@ interface SubscriptionStatusView {
   inCooldown: boolean
   cooldownRemainingMs: number
   pinnedSessions: number
+  activeConcurrency: number
+  maxConcurrency: number
   stats: {
     requests: number
     failures: number
@@ -109,6 +113,7 @@ const DEFAULT_CONFIG: PluginConfigDraft = {
   cooldownBaseMs: 60_000,
   cooldownMaxMs: 900_000,
   quotaPollIntervalMs: 120_000,
+  subagentPriorityDispatch: true,
   usageTrackingEnabled: true,
   usageLogDir: '',
   usageRetentionDays: 30,
@@ -219,6 +224,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   const [secretInputs, setSecretInputs] = useState<Record<string, { apiKey?: string; sessionToken?: string }>>({})
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [expandedConfig, setExpandedConfig] = useState<Record<string, boolean>>({})
   const [expandedQuota, setExpandedQuota] = useState<Record<string, boolean>>({})
   const [quickImportOpen, setQuickImportOpen] = useState<Record<string, boolean>>({})
   const [quickImportText, setQuickImportText] = useState<Record<string, string>>({})
@@ -259,6 +265,14 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
     void loadStatus()
   }, [loadStatus])
 
+  useEffect(() => {
+    if (view === 'summary' || activeTab !== 'subscriptions') return
+    const timer = window.setInterval(() => {
+      void loadStatus()
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [view, activeTab, loadStatus])
+
   const updateDraft = (patch: Partial<PluginConfigDraft>) => {
     setDraft(prev => ({ ...prev, ...patch }))
     setDirty(true)
@@ -294,6 +308,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
         },
       ],
     }))
+    setExpandedConfig(prev => ({ ...prev, [id]: true }))
     setDirty(true)
     setNotice(null)
   }
@@ -347,6 +362,9 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
         enabled: sub.enabled,
         apiKeyRef: sub.apiKeyRef.trim(),
         weight: Number.isFinite(sub.weight) ? Math.max(0, sub.weight) : 100,
+        ...(typeof sub.maxConcurrency === 'number' && Number.isFinite(sub.maxConcurrency) && sub.maxConcurrency >= 1
+          ? { maxConcurrency: Math.min(1000, Math.floor(sub.maxConcurrency)) }
+          : {}),
         ...(sub.baseUrl?.trim() ? { baseUrl: sub.baseUrl.trim() } : {}),
         ...(sub.protocol ? { protocol: sub.protocol } : {}),
         ...(sub.workspaceId?.trim() ? { workspaceId: sub.workspaceId.trim() } : {}),
@@ -362,6 +380,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           { op: 'set', path: ['quotaApiBaseUrl'], value: draft.quotaApiBaseUrl.trim() || DEFAULT_CONFIG.quotaApiBaseUrl },
           { op: 'set', path: ['cacheTtlMs'], value: Math.max(5000, draft.cacheTtlMs) },
           { op: 'set', path: ['quotaPollIntervalMs'], value: Math.max(10_000, draft.quotaPollIntervalMs) },
+          { op: 'set', path: ['subagentPriorityDispatch'], value: draft.subagentPriorityDispatch },
           { op: 'set', path: ['usageTrackingEnabled'], value: draft.usageTrackingEnabled },
           { op: 'set', path: ['usageLogDir'], value: draft.usageLogDir.trim() },
           { op: 'set', path: ['usageRetentionDays'], value: Math.max(0, draft.usageRetentionDays) },
@@ -574,6 +593,9 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
             enabled: sub.enabled,
             apiKeyRef: sub.apiKeyRef.trim(),
             weight: Number.isFinite(sub.weight) ? Math.max(0, sub.weight) : 100,
+            ...(typeof sub.maxConcurrency === 'number' && Number.isFinite(sub.maxConcurrency) && sub.maxConcurrency >= 1
+              ? { maxConcurrency: Math.min(1000, Math.floor(sub.maxConcurrency)) }
+              : {}),
             ...(sub.baseUrl?.trim() ? { baseUrl: sub.baseUrl.trim() } : {}),
             ...(sub.protocol ? { protocol: sub.protocol } : {}),
             ...(sub.workspaceId?.trim() ? { workspaceId: sub.workspaceId.trim() } : {}),
@@ -592,6 +614,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           cooldownBaseMs: Math.max(1000, draft.cooldownBaseMs),
           cooldownMaxMs: Math.max(5000, draft.cooldownMaxMs),
           quotaPollIntervalMs: Math.max(10_000, draft.quotaPollIntervalMs),
+          subagentPriorityDispatch: draft.subagentPriorityDispatch,
           usageTrackingEnabled: draft.usageTrackingEnabled,
           usageLogDir: draft.usageLogDir.trim(),
           usageRetentionDays: Math.max(0, draft.usageRetentionDays),
@@ -663,6 +686,7 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           { op: 'set', path: ['cooldownBaseMs'], value: imported.cooldownBaseMs },
           { op: 'set', path: ['cooldownMaxMs'], value: imported.cooldownMaxMs },
           { op: 'set', path: ['quotaPollIntervalMs'], value: imported.quotaPollIntervalMs },
+          { op: 'set', path: ['subagentPriorityDispatch'], value: imported.subagentPriorityDispatch ?? true },
           { op: 'set', path: ['usageTrackingEnabled'], value: imported.usageTrackingEnabled },
           { op: 'set', path: ['usageLogDir'], value: imported.usageLogDir },
           { op: 'set', path: ['usageRetentionDays'], value: imported.usageRetentionDays },
@@ -895,6 +919,14 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           <label style={{ display: 'flex', alignItems: 'center', gap: '6px', alignSelf: 'end', paddingBottom: '6px', cursor: 'pointer' }}>
             <input
               type="checkbox"
+              checked={draft.subagentPriorityDispatch}
+              onChange={e => updateDraft({ subagentPriorityDispatch: e.target.checked })}
+            />
+            <span style={{ fontSize: '12px' }}>{t('subagentPriorityDispatch')}</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', alignSelf: 'end', paddingBottom: '6px', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
               checked={draft.usageTrackingEnabled}
               onChange={e => updateDraft({ usageTrackingEnabled: e.target.checked })}
             />
@@ -916,19 +948,53 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
           const sharePct = live && totalEffectiveWeight > 0
             ? Math.round((live.effectiveWeight / totalEffectiveWeight) * 100)
             : 0
+          const isConfigExpanded = Boolean(expandedConfig[sub.id])
           const showAdvanced = expandedQuota[sub.id] ?? Boolean(sub.workspaceId || sub.quotaUrl)
           const secDraft = secretInputs[sub.id] ?? {}
+          const activeConcurrency = live?.activeConcurrency ?? 0
+          const maxConcurrency = live?.maxConcurrency ?? (sub.maxConcurrency && sub.maxConcurrency >= 1 ? Math.floor(sub.maxConcurrency) : 10)
+          const concurrencyRatio = maxConcurrency > 0 ? activeConcurrency / maxConcurrency : 0
+          const concurrencyFull = maxConcurrency > 0 && activeConcurrency >= maxConcurrency
+          const concurrencyWarn = !concurrencyFull && concurrencyRatio >= 0.8
+          const concurrencyActive = activeConcurrency > 0
+          const concurrencyColor = concurrencyFull
+            ? '#ef4444'
+            : concurrencyWarn
+              ? '#f59e0b'
+              : concurrencyActive
+                ? '#3b82f6'
+                : 'inherit'
+          const concurrencyBg = concurrencyFull
+            ? 'rgba(239, 68, 68, 0.14)'
+            : concurrencyWarn
+              ? 'rgba(245, 158, 11, 0.14)'
+              : concurrencyActive
+                ? 'rgba(59, 130, 246, 0.14)'
+                : 'rgba(128, 128, 128, 0.12)'
+          const concurrencyBorder = concurrencyFull
+            ? 'rgba(239, 68, 68, 0.4)'
+            : concurrencyWarn
+              ? 'rgba(245, 158, 11, 0.4)'
+              : concurrencyActive
+                ? 'rgba(59, 130, 246, 0.4)'
+                : 'var(--dsw-color-border-primary, rgba(128, 128, 128, 0.3))'
 
           return (
             <div key={sub.id} style={cardStyle}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <input
                     type="checkbox"
                     checked={sub.enabled}
                     onChange={e => updateSub(index, { enabled: e.target.checked })}
                   />
-                  <strong>{sub.name || sub.id}</strong>
+                  <strong
+                    style={{ cursor: 'pointer', userSelect: 'none' }}
+                    title={isConfigExpanded ? t('collapseConfig') : t('expandConfig')}
+                    onClick={() => setExpandedConfig(prev => ({ ...prev, [sub.id]: !isConfigExpanded }))}
+                  >
+                    {sub.name || sub.id}
+                  </strong>
                   <span style={{ fontSize: '11px', opacity: 0.7, padding: '2px 6px', borderRadius: '4px', border: '1px solid currentColor' }}>
                     {live?.apiKeyConfigured ? `${t('apiKeyConfigured')} (${live.apiKeyPreview ?? '••••'})` : t('apiKeyMissing')}
                   </span>
@@ -937,6 +1003,25 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
                       {t('cooldown')} ({Math.ceil(live.cooldownRemainingMs / 1000)}s)
                     </span>
                   )}
+                </div>
+                <div
+                  title={`${t('sessionConcurrency')}: ${activeConcurrency}/${maxConcurrency}`}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    padding: '3px 10px',
+                    borderRadius: '999px',
+                    color: concurrencyColor,
+                    background: concurrencyBg,
+                    border: `1px solid ${concurrencyBorder}`,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  <span style={{ fontSize: '11px', fontWeight: 500, opacity: 0.8 }}>{t('sessionConcurrency')}</span>
+                  <span>{activeConcurrency}/{maxConcurrency}</span>
                 </div>
                 <div style={{ display: 'flex', gap: '6px' }}>
                   {live?.inCooldown && (
@@ -1040,64 +1125,6 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
                 </div>
               )}
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '8px' }}>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '12px', opacity: 0.8 }}>Name</span>
-                  <input
-                    style={inputStyle}
-                    value={sub.name}
-                    onChange={e => updateSub(index, { name: e.target.value })}
-                  />
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('apiKey')}</span>
-                  <input
-                    type="password"
-                    style={inputStyle}
-                    placeholder={t('apiKeyPlaceholder')}
-                    value={secDraft.apiKey ?? ''}
-                    onChange={(e) => {
-                      const val = e.target.value
-                      setSecretInputs(prev => ({ ...prev, [sub.id]: { ...prev[sub.id], apiKey: val } }))
-                      setDirty(true)
-                    }}
-                  />
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('weight')}</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={10000}
-                    style={inputStyle}
-                    value={sub.weight}
-                    onChange={e => updateSub(index, { weight: Math.max(0, Number(e.target.value) || 0) })}
-                  />
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('protocol')}</span>
-                  <select
-                    style={inputStyle}
-                    value={sub.protocol ?? ''}
-                    onChange={e => updateSub(index, { protocol: (e.target.value || undefined) as ProtocolKind | undefined })}
-                  >
-                    <option value="">{t('protocolInherit')}</option>
-                    <option value="openai-completions">OpenAI Completions</option>
-                    <option value="anthropic-messages">Anthropic Messages</option>
-                    <option value="openai-responses">OpenAI Responses</option>
-                  </select>
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('baseUrl')}</span>
-                  <input
-                    style={inputStyle}
-                    placeholder={draft.defaultBaseUrl}
-                    value={sub.baseUrl ?? ''}
-                    onChange={e => updateSub(index, { baseUrl: e.target.value })}
-                  />
-                </label>
-              </div>
-
               {quickImportOpen[sub.id] && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '8px', border: '1px dashed var(--dsw-color-accent, #2563eb)', background: 'rgba(37, 99, 235, 0.06)' }}>
                   <div style={{ fontSize: '12px', opacity: 0.9 }}>{t('quickImportGuide')}</div>
@@ -1150,47 +1177,138 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
               <div>
                 <button
                   type="button"
-                  style={{ ...btnStyle, padding: '4px 8px', fontSize: '11px' }}
-                  onClick={() => setExpandedQuota(prev => ({ ...prev, [sub.id]: !showAdvanced }))}
+                  style={{
+                    ...btnStyle,
+                    padding: '4px 10px',
+                    fontSize: '12px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                  }}
+                  onClick={() => setExpandedConfig(prev => ({ ...prev, [sub.id]: !isConfigExpanded }))}
                 >
-                  {showAdvanced ? '▾ ' : '▸ '}
-                  {t('advancedQuota')}
+                  <span>{isConfigExpanded ? '▾' : '▸'}</span>
+                  <span>{isConfigExpanded ? t('collapseConfig') : t('expandConfig')}</span>
                 </button>
-                {showAdvanced && (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '8px', marginTop: '8px' }}>
+              </div>
+
+              {isConfigExpanded && (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '8px' }}>
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('workspaceId')}</span>
+                      <span style={{ fontSize: '12px', opacity: 0.8 }}>Name</span>
                       <input
                         style={inputStyle}
-                        value={sub.workspaceId ?? ''}
-                        onChange={e => updateSub(index, { workspaceId: e.target.value })}
+                        value={sub.name}
+                        onChange={e => updateSub(index, { name: e.target.value })}
                       />
                     </label>
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('sessionToken')}</span>
+                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('apiKey')}</span>
                       <input
                         type="password"
                         style={inputStyle}
-                        placeholder={t('sessionTokenPlaceholder')}
-                        value={secDraft.sessionToken ?? ''}
+                        placeholder={t('apiKeyPlaceholder')}
+                        value={secDraft.apiKey ?? ''}
                         onChange={(e) => {
                           const val = e.target.value
-                          setSecretInputs(prev => ({ ...prev, [sub.id]: { ...prev[sub.id], sessionToken: val } }))
+                          setSecretInputs(prev => ({ ...prev, [sub.id]: { ...prev[sub.id], apiKey: val } }))
                           setDirty(true)
                         }}
                       />
                     </label>
                     <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('quotaUrl')}</span>
+                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('weight')}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10000}
+                        style={inputStyle}
+                        value={sub.weight}
+                        onChange={e => updateSub(index, { weight: Math.max(0, Number(e.target.value) || 0) })}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('maxConcurrency')}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        style={inputStyle}
+                        value={sub.maxConcurrency ?? 10}
+                        onChange={e => updateSub(index, { maxConcurrency: Math.min(1000, Math.max(1, Math.floor(Number(e.target.value) || 10))) })}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('protocol')}</span>
+                      <select
+                        style={inputStyle}
+                        value={sub.protocol ?? ''}
+                        onChange={e => updateSub(index, { protocol: (e.target.value || undefined) as ProtocolKind | undefined })}
+                      >
+                        <option value="">{t('protocolInherit')}</option>
+                        <option value="openai-completions">OpenAI Completions</option>
+                        <option value="anthropic-messages">Anthropic Messages</option>
+                        <option value="openai-responses">OpenAI Responses</option>
+                      </select>
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('baseUrl')}</span>
                       <input
                         style={inputStyle}
-                        value={sub.quotaUrl ?? ''}
-                        onChange={e => updateSub(index, { quotaUrl: e.target.value })}
+                        placeholder={draft.defaultBaseUrl}
+                        value={sub.baseUrl ?? ''}
+                        onChange={e => updateSub(index, { baseUrl: e.target.value })}
                       />
                     </label>
                   </div>
-                )}
-              </div>
+
+                  <div>
+                    <button
+                      type="button"
+                      style={{ ...btnStyle, padding: '4px 8px', fontSize: '11px' }}
+                      onClick={() => setExpandedQuota(prev => ({ ...prev, [sub.id]: !showAdvanced }))}
+                    >
+                      {showAdvanced ? '▾ ' : '▸ '}
+                      {t('advancedQuota')}
+                    </button>
+                    {showAdvanced && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '8px', marginTop: '8px' }}>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                          <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('workspaceId')}</span>
+                          <input
+                            style={inputStyle}
+                            value={sub.workspaceId ?? ''}
+                            onChange={e => updateSub(index, { workspaceId: e.target.value })}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                          <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('sessionToken')}</span>
+                          <input
+                            type="password"
+                            style={inputStyle}
+                            placeholder={t('sessionTokenPlaceholder')}
+                            value={secDraft.sessionToken ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              setSecretInputs(prev => ({ ...prev, [sub.id]: { ...prev[sub.id], sessionToken: val } }))
+                              setDirty(true)
+                            }}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                          <span style={{ fontSize: '12px', opacity: 0.8 }}>{t('quotaUrl')}</span>
+                          <input
+                            style={inputStyle}
+                            value={sub.quotaUrl ?? ''}
+                            onChange={e => updateSub(index, { quotaUrl: e.target.value })}
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )
         })}
