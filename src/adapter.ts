@@ -59,12 +59,20 @@ const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60_000
 const FAILURE_RETRY_COOLDOWN_MS = 10_000
 const DEFAULT_MAX_TRANSIENT_RETRIES = 2
 
-function computeCatalogSignature(models: readonly LlmModelInfo[]): string {
-  return JSON.stringify(models.map(m => ({
-    id: m.id,
-    name: m.name,
-    inputModalities: m.inputModalities,
-  })))
+function computeCatalogSignature(
+  models: readonly LlmModelInfo[],
+  metadataById: ReadonlyMap<string, ModelConfigEntry>,
+): string {
+  return JSON.stringify(models.map((m) => {
+    const meta = metadataById.get(m.id)
+    return {
+      id: m.id,
+      name: m.name,
+      inputModalities: m.inputModalities,
+      contextWindow: meta?.contextWindow,
+      maxTokens: meta?.maxTokens,
+    }
+  }))
 }
 
 export class OpenDesignLlmAdapter extends LlmAdapter {
@@ -157,7 +165,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
             }
           }
 
-          const nextSignature = computeCatalogSignature(this.cachedModels)
+          const nextSignature = computeCatalogSignature(this.cachedModels, this.cachedMeta)
           if (emitOnChange && this.catalogSignature !== '' && nextSignature !== this.catalogSignature) {
             this.deps.onModelsUpdated?.()
           }

@@ -97,8 +97,8 @@ export const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[] = [
   {
     id: 'deepseek-v4.1-flash',
     name: 'DeepSeek V4.1 Flash',
-    contextWindow: 131072,
-    maxTokens: 16384,
+    contextWindow: 1048000,
+    maxTokens: 128000,
     supportsImages: true,
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
   },

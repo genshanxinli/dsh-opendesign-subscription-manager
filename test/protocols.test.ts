@@ -5,6 +5,7 @@ import { DEFAULT_OPENDESIGN_MODELS, type PluginOptions } from '../src/config.ts'
 import { QuotaManager } from '../src/quota.ts'
 import { SubscriptionRouter } from '../src/router.ts'
 import { OpenDesignLlmAdapter } from '../src/adapter.ts'
+import { discoverUnifiedModels } from '../src/protocols/discovery.ts'
 
 function sseResponse(events: string[], status = 200, extraHeaders: Record<string, string> = {}): Response {
   const payload = events.join('\n\n') + '\n\n'
@@ -805,5 +806,190 @@ describe('Protocols, Failover & Unified Catalog', () => {
     // Round 1 (s1 + s2) -> sleep 1200ms -> Round 2 (s1 + s2) -> throw
     assert.equal(fetchCount, 4)
     assert.deepEqual(sleepCalls, [1200])
+  })
+
+  it('preserves remote contextWindow/maxTokens over defaultModels, parses expanded metadata, and prioritizes sub.models', async () => {
+    const legacyDefaults = DEFAULT_OPENDESIGN_MODELS.map(m => (
+      m.id === 'deepseek-v4.1-flash'
+        ? { ...m, contextWindow: 131072, maxTokens: 16384 }
+        : { ...m }
+    ))
+
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: legacyDefaults,
+      subscriptions: [
+        {
+          id: 's1',
+          name: 'Sub 1',
+          enabled: true,
+          apiKeyRef: 'K1',
+          weight: 100,
+          models: [
+            { id: 'gpt-5', contextWindow: 400000, maxTokens: 64000 },
+          ],
+        },
+      ],
+    }
+
+    const hitEndpoints: string[] = []
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      fetchImpl: async (url) => {
+        const u = String(url)
+        hitEndpoints.push(u)
+        if (u.endsWith('/models')) {
+          return Response.json({
+            data: [
+              {
+                id: 'deepseek-v4.1-flash',
+                metadata: { context_limit: 1048000, output_budget: 128000 },
+              },
+              {
+                id: 'claude-sonnet-4-5',
+                context_window: '1000000',
+                max_output_tokens: '64000',
+              },
+              {
+                id: 'gateway-model',
+                context_length: 256000,
+                metadata: { context_budget: 65536 },
+                top_provider: { max_completion_tokens: '32768' },
+              },
+              {
+                id: 'gpt-5',
+                context_window: 200000,
+                max_output_tokens: 16384,
+              },
+            ],
+          })
+        }
+        if (u.endsWith('/messages')) {
+          return sseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10}}}',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Anthropic OK"}}',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+          ])
+        }
+        return sseResponse([
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Responses OK"}',
+          'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":2}}}',
+        ])
+      },
+    })
+
+    const list = await adapter.listModels('opendesign')
+    assert.deepEqual(
+      list.map(m => m.id),
+      ['deepseek-v4.1-flash', 'claude-sonnet-4-5', 'gateway-model', 'gpt-5'],
+    )
+
+    // Remote 1M metadata is NOT overwritten by legacy defaultModels (131072 / 16384)
+    const flash = await adapter.resolveModel('opendesign', 'deepseek-v4.1-flash')
+    assert.equal(flash.context?.contextWindow, 1048000)
+    assert.equal(flash.defaultMaxTokens, 128000)
+
+    // String context_window & max_output_tokens parsed, and defaultModels still fills missing protocol
+    const claude = await adapter.resolveModel('opendesign', 'claude-sonnet-4-5')
+    assert.equal(claude.context?.contextWindow, 1000000)
+    assert.equal(claude.defaultMaxTokens, 64000)
+
+    // context_length takes precedence over smaller metadata.context_budget, and top_provider.max_completion_tokens works
+    const gateway = await adapter.resolveModel('opendesign', 'gateway-model')
+    assert.equal(gateway.context?.contextWindow, 256000)
+    assert.equal(gateway.defaultMaxTokens, 32768)
+
+    // sub.models explicit override wins over both remote and defaultModels, while defaultModels fills missing protocol
+    const gpt5 = await adapter.resolveModel('opendesign', 'gpt-5')
+    assert.equal(gpt5.context?.contextWindow, 400000)
+    assert.equal(gpt5.defaultMaxTokens, 64000)
+
+    await collectChunks(adapter.stream(baseRequest('claude-sonnet-4-5')))
+    await collectChunks(adapter.stream(baseRequest('gpt-5')))
+    assert.ok(hitEndpoints.includes('https://amr-link.open-design.ai/v1/messages'))
+    assert.ok(hitEndpoints.includes('https://amr-link.open-design.ai/v1/responses'))
+
+    const discovered = await discoverUnifiedModels(
+      options,
+      async () => 'sk-1',
+      async () => Response.json({
+        data: [
+          { id: 'deepseek-v4.1-flash', metadata: { context_limit: 1048000, output_budget: 128000 } },
+          { id: 'claude-sonnet-4-5', context_window: '1000000' },
+          { id: 'gpt-5', context_window: 200000, max_output_tokens: 16384 },
+        ],
+      }),
+    )
+    assert.equal(discovered.metadataById.get('deepseek-v4.1-flash')?.contextWindow, 1048000)
+    assert.equal(discovered.metadataById.get('claude-sonnet-4-5')?.protocol, 'anthropic-messages')
+    assert.equal(discovered.metadataById.get('claude-sonnet-4-5')?.contextWindow, 1000000)
+    assert.equal(discovered.metadataById.get('claude-sonnet-4-5')?.maxTokens, 16384)
+    assert.equal(discovered.metadataById.get('gpt-5')?.protocol, 'openai-responses')
+    assert.equal(discovered.metadataById.get('gpt-5')?.contextWindow, 400000)
+    assert.equal(discovered.metadataById.get('gpt-5')?.maxTokens, 64000)
+  })
+
+  it('fills missing maxTokens from defaultModels when remote omits maxTokens and emits onModelsUpdated when contextWindow changes', async () => {
+    let remotePhase: 'initial' | 'updated' = 'initial'
+    let updateEvents = 0
+
+    const options: PluginOptions = {
+      providerName: 'OpenDesign',
+      defaultBaseUrl: 'https://amr-link.open-design.ai/v1',
+      defaultProtocol: 'openai-completions',
+      quotaApiBaseUrl: 'https://amr-api.open-design.ai',
+      cacheTtlMs: 300_000,
+      cooldownBaseMs: 60_000,
+      cooldownMaxMs: 900_000,
+      quotaPollIntervalMs: 120_000,
+      defaultModels: DEFAULT_OPENDESIGN_MODELS,
+      subscriptions: [
+        { id: 's1', name: 'Sub 1', enabled: true, apiKeyRef: 'K1', weight: 100 },
+      ],
+    }
+
+    const qm = new QuotaManager({ resolveSecret: async () => undefined })
+    const router = new SubscriptionRouter({ quotaManager: qm })
+    const adapter = new OpenDesignLlmAdapter({
+      getOptions: () => options,
+      resolveSecret: async () => 'sk-1',
+      quotaManager: qm,
+      router,
+      onModelsUpdated: () => { updateEvents += 1 },
+      fetchImpl: async () => Response.json({
+        data: [
+          {
+            id: 'deepseek-v4.1-flash',
+            context_window: remotePhase === 'initial' ? 131072 : 1048000,
+          },
+        ],
+      }),
+    })
+
+    await adapter.listModels('opendesign')
+    const initialFlash = await adapter.resolveModel('opendesign', 'deepseek-v4.1-flash')
+    assert.equal(initialFlash.context?.contextWindow, 131072)
+    assert.equal(initialFlash.defaultMaxTokens, 128000)
+    assert.equal(updateEvents, 0)
+
+    remotePhase = 'updated'
+    await adapter.refreshModels()
+    const updatedFlash = await adapter.resolveModel('opendesign', 'deepseek-v4.1-flash')
+    assert.equal(updatedFlash.context?.contextWindow, 1048000)
+    assert.equal(updateEvents, 1)
   })
 })

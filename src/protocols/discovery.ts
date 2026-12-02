@@ -56,13 +56,35 @@ function createTimeoutSignal(
   }
 }
 
+type NumericLike = number | string
+
 export interface RemoteModelItem {
   id?: string
   name?: string
   display_name?: string
   enabled?: boolean
-  context_length?: number
-  max_tokens?: number
+  context_length?: NumericLike
+  context_window?: NumericLike
+  contextWindow?: NumericLike
+  max_context_length?: NumericLike
+  max_context_tokens?: NumericLike
+  max_input_tokens?: NumericLike
+  input_token_limit?: NumericLike
+  max_tokens?: NumericLike
+  max_output_tokens?: NumericLike
+  max_completion_tokens?: NumericLike
+  output_token_limit?: NumericLike
+  top_provider?: {
+    context_length?: NumericLike
+    max_completion_tokens?: NumericLike
+  }
+  limits?: {
+    context?: NumericLike
+    context_window?: NumericLike
+    max_input_tokens?: NumericLike
+    output?: NumericLike
+    max_output_tokens?: NumericLike
+  }
   input_modalities?: unknown
   modalities?: unknown
   supported_modalities?: unknown
@@ -77,9 +99,12 @@ export interface RemoteModelItem {
     modality?: unknown
   }
   metadata?: {
-    context_limit?: number
-    context_budget?: number
-    output_budget?: number
+    context_limit?: NumericLike
+    context_window?: NumericLike
+    context_length?: NumericLike
+    context_budget?: NumericLike
+    output_budget?: NumericLike
+    max_output_tokens?: NumericLike
     input_modalities?: unknown
     modalities?: unknown
     capabilities?: unknown
@@ -96,6 +121,17 @@ function parseFiniteNum(val: unknown): number | undefined {
   if (typeof val === 'string' && val.trim() !== '') {
     const n = Number(val)
     if (Number.isFinite(n) && n >= 0) return n
+  }
+  return undefined
+}
+
+function pickPositiveInt(...values: unknown[]): number | undefined {
+  for (const val of values) {
+    const n = parseFiniteNum(val)
+    if (n !== undefined && n > 0) {
+      const floored = Math.floor(n)
+      if (floored > 0) return floored
+    }
   }
   return undefined
 }
@@ -330,17 +366,41 @@ export async function fetchSubscriptionModelsDetailed(
       })
       .map((item) => {
         const id = item.id!.trim()
-        const contextWindow = item.metadata?.context_limit
-          ?? item.metadata?.context_budget
-          ?? item.context_length
-        const maxTokens = item.metadata?.output_budget ?? item.max_tokens
+        const contextWindow = pickPositiveInt(
+          item.metadata?.context_limit,
+          item.metadata?.context_window,
+          item.metadata?.context_length,
+          item.context_window,
+          item.contextWindow,
+          item.context_length,
+          item.max_context_length,
+          item.max_context_tokens,
+          item.max_input_tokens,
+          item.input_token_limit,
+          item.top_provider?.context_length,
+          item.limits?.context,
+          item.limits?.context_window,
+          item.limits?.max_input_tokens,
+          item.metadata?.context_budget,
+        )
+        const maxTokens = pickPositiveInt(
+          item.metadata?.output_budget,
+          item.metadata?.max_output_tokens,
+          item.max_output_tokens,
+          item.max_completion_tokens,
+          item.max_tokens,
+          item.output_token_limit,
+          item.top_provider?.max_completion_tokens,
+          item.limits?.output,
+          item.limits?.max_output_tokens,
+        )
         const supportsImages = detectRemoteSupportsImages(item, id)
         const pricing = parseRemotePricing(item.pricing)
         return {
           id,
           name: item.display_name ?? item.name ?? id,
-          ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
-          ...(typeof maxTokens === 'number' ? { maxTokens } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
           ...(supportsImages !== undefined ? { supportsImages } : {}),
           reasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
           ...(pricing ? { pricing } : {}),
@@ -389,23 +449,26 @@ export async function discoverUnifiedModels(
 ): Promise<DiscoverUnifiedModelsResult> {
   const merged = new Map<string, ModelConfigEntry>()
 
+  const mergeEntry = (base: ModelConfigEntry, override: ModelConfigEntry): ModelConfigEntry => ({
+    ...base,
+    ...override,
+    name: override.name ?? base.name,
+    protocol: override.protocol ?? base.protocol,
+    contextWindow: override.contextWindow ?? base.contextWindow,
+    maxTokens: override.maxTokens ?? base.maxTokens,
+    supportsImages: override.supportsImages ?? base.supportsImages,
+    reasoningEfforts: override.reasoningEfforts ?? base.reasoningEfforts,
+    pricing: override.pricing ?? base.pricing,
+  })
+
   const upsert = (entry: ModelConfigEntry): void => {
     const existing = merged.get(entry.id)
-    if (!existing) {
-      merged.set(entry.id, { ...entry })
-    } else {
-      merged.set(entry.id, {
-        ...existing,
-        ...entry,
-        name: entry.name ?? existing.name,
-        protocol: entry.protocol ?? existing.protocol,
-        contextWindow: entry.contextWindow ?? existing.contextWindow,
-        maxTokens: entry.maxTokens ?? existing.maxTokens,
-        supportsImages: entry.supportsImages ?? existing.supportsImages,
-        reasoningEfforts: entry.reasoningEfforts ?? existing.reasoningEfforts,
-        pricing: entry.pricing ?? existing.pricing,
-      })
-    }
+    merged.set(entry.id, existing ? mergeEntry(existing, entry) : { ...entry })
+  }
+
+  const upsertDefaults = (entry: ModelConfigEntry): void => {
+    const existing = merged.get(entry.id)
+    merged.set(entry.id, existing ? mergeEntry(entry, existing) : { ...entry })
   }
 
   // 1. Query enabled subscriptions in parallel for remote /models catalog
@@ -433,8 +496,8 @@ export async function discoverUnifiedModels(
     for (const item of sub.models ?? []) upsert(item)
   }
 
-  // 3. Merge global defaultModels / overrides (preserving order if remote was empty)
-  for (const item of options.defaultModels) upsert(item)
+  // 3. Merge global defaultModels as fill-only fallbacks (preserving remote and sub.models fields)
+  for (const item of options.defaultModels) upsertDefaults(item)
 
   const models = [...merged.values()].map(toLlmModelInfo)
   return {

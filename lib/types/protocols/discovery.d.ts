@@ -17,13 +17,34 @@ export interface DiscoverUnifiedModelsResult {
     enabledSubscriptionCount: number;
     remoteResults: SubscriptionModelFetchResult[];
 }
+type NumericLike = number | string;
 export interface RemoteModelItem {
     id?: string;
     name?: string;
     display_name?: string;
     enabled?: boolean;
-    context_length?: number;
-    max_tokens?: number;
+    context_length?: NumericLike;
+    context_window?: NumericLike;
+    contextWindow?: NumericLike;
+    max_context_length?: NumericLike;
+    max_context_tokens?: NumericLike;
+    max_input_tokens?: NumericLike;
+    input_token_limit?: NumericLike;
+    max_tokens?: NumericLike;
+    max_output_tokens?: NumericLike;
+    max_completion_tokens?: NumericLike;
+    output_token_limit?: NumericLike;
+    top_provider?: {
+        context_length?: NumericLike;
+        max_completion_tokens?: NumericLike;
+    };
+    limits?: {
+        context?: NumericLike;
+        context_window?: NumericLike;
+        max_input_tokens?: NumericLike;
+        output?: NumericLike;
+        max_output_tokens?: NumericLike;
+    };
     input_modalities?: unknown;
     modalities?: unknown;
     supported_modalities?: unknown;
@@ -38,9 +59,12 @@ export interface RemoteModelItem {
         modality?: unknown;
     };
     metadata?: {
-        context_limit?: number;
-        context_budget?: number;
-        output_budget?: number;
+        context_limit?: NumericLike;
+        context_window?: NumericLike;
+        context_length?: NumericLike;
+        context_budget?: NumericLike;
+        output_budget?: NumericLike;
+        max_output_tokens?: NumericLike;
         input_modalities?: unknown;
         modalities?: unknown;
         capabilities?: unknown;
@@ -66,3 +90,4 @@ export declare function fetchSubscriptionModels(sub: SubscriptionConfigEntry, op
  * into a single unified OpenDesign model list.
  */
 export declare function discoverUnifiedModels(options: PluginOptions, resolveSecret: ResolveSecret, fetchImpl?: typeof fetch, signal?: AbortSignal, previousRemoteBySub?: ReadonlyMap<string, readonly ModelConfigEntry[]>, timeoutMs?: number): Promise<DiscoverUnifiedModelsResult>;
+export {};
