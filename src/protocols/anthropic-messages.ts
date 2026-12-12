@@ -71,6 +71,15 @@ function projectAnthropicMessages(
       const blocks: Array<Record<string, unknown>> = []
       for (const b of msg.content) {
         if (b.type === 'text') blocks.push({ type: 'text', text: b.text })
+        else if (b.type === 'reasoning') {
+          // Deliberately not replayed. Anthropic accepts a `thinking` block only with the
+          // `signature` its own stream issued, and this adapter never stored one (the
+          // terminal chunk carries no replay envelope), so forwarding bare text would be
+          // rejected as an unsigned thinking block. The block is skipped explicitly so a
+          // reasoning-only assistant turn still yields no empty message below, and every
+          // existing text / tool_use projection stays byte-identical.
+          continue
+        }
         else if (b.type === 'tool-call') {
           let inputObj: unknown = {}
           try {

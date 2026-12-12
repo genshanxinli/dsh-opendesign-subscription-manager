@@ -1,6 +1,6 @@
 {
   "name": "dsh-opendesign-subscription-manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenDesign multi-subscription manager for dsh with a single unified model list, cache-first affinity, quota-weighted routing, and multi-protocol support",
   "license": "MIT",
   "type": "module",

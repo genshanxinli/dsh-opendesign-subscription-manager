@@ -1,5 +1,6 @@
 import { normalizeBaseUrl } from './config.ts'
 import { formatSessionCookieHeader } from './quota.ts'
+import { resolveDirectFetch } from './http-client.ts'
 
 export interface DiscoveredWorkspace {
   readonly id: string
@@ -284,7 +285,7 @@ function collectWorkspacesFromPayload(payload: unknown, out: Map<string, Discove
 export async function discoverWorkspaces(
   apiBase: string,
   sessionToken: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = resolveDirectFetch(),
   signal?: AbortSignal,
 ): Promise<DiscoveredWorkspace[]> {
   const base = normalizeBaseUrl(apiBase || 'https://amr-api.open-design.ai')

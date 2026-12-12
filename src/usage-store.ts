@@ -8,6 +8,7 @@ import { normalizeBaseUrl } from './config.ts'
 import type { SelectionReason } from './router.ts'
 import type { UpstreamCostMeta } from './protocols/sse.ts'
 import type { SessionContextMetadata } from './session-meta.ts'
+import { resolveDirectFetch } from './http-client.ts'
 
 export type CostSource = 'reconciled' | 'actual' | 'estimated' | 'unknown'
 export type UsageStatus = 'success' | 'error' | 'aborted'
@@ -254,6 +255,12 @@ export interface UsageStoreOptions {
   logFilePath?: string
   now?: () => number
   onLog?: (level: 'info' | 'warn', message: string) => void
+  /**
+   * Static list-price lookup used as the last resort once a model has no
+   * configured and no learned price. Supplying it is what keeps historical
+   * `unknown` records repricable after the fact.
+   */
+  getFallbackPricing?: (modelId: string) => ModelPricing | undefined
   resolveSessionMetadata?: (
     sessionId: string,
   ) => Promise<SessionContextMetadata | undefined> | SessionContextMetadata | undefined
@@ -607,6 +614,7 @@ export class UsageStore {
   private readonly onLog?: (level: 'info' | 'warn', message: string) => void
   private readonly resolveSessionMetadataFn?: UsageStoreOptions['resolveSessionMetadata']
   private readonly resolveSessionMetadataSyncFn?: UsageStoreOptions['resolveSessionMetadataSync']
+  private readonly getFallbackPricingFn?: UsageStoreOptions['getFallbackPricing']
 
   private records: UsageRecord[] = []
   private readonly learnedPricing = new Map<string, ModelPricing>()
@@ -620,6 +628,7 @@ export class UsageStore {
     this.onLog = options.onLog
     this.resolveSessionMetadataFn = options.resolveSessionMetadata
     this.resolveSessionMetadataSyncFn = options.resolveSessionMetadataSync
+    this.getFallbackPricingFn = options.getFallbackPricing
   }
 
   invalidateSessionMetadata(sessionId?: string): void {
@@ -731,6 +740,14 @@ export class UsageStore {
     return join(homedir(), '.dsh', 'opendesign-usage', 'records.jsonl')
   }
 
+  /**
+   * Sidecar holding prices learned from remote billing reconciliation. It lives
+   * next to `records.jsonl` so a single usage directory stays self-contained.
+   */
+  resolvePricingFilePath(): string {
+    return join(dirname(this.resolveLogFilePath()), 'pricing.json')
+  }
+
   getLearnedPricing(modelId: string): ModelPricing | undefined {
     return this.learnedPricing.get(modelId)
   }
@@ -743,16 +760,109 @@ export class UsageStore {
       && existing.cacheReadPer1M === pricing.cacheReadPer1M
       && existing.cacheWritePer1M === pricing.cacheWritePer1M
       && existing.outputPer1M === pricing.outputPer1M
+      && existing.currency === pricing.currency
     ) {
       return false
     }
     this.learnedPricing.set(modelId, pricing)
+    // Fire-and-forget: callers are on the request path and must not block on
+    // disk. The write queue serialises it behind any pending record rewrite.
+    void this.persistLearnedPricing().catch((error) => {
+      this.onLog?.('warn', `failed to persist learned pricing: ${error instanceof Error ? error.message : String(error)}`)
+    })
     return true
+  }
+
+  /**
+   * Price for a model: learned from billing first (authoritative), then the
+   * static list-price table. Returns undefined when neither is available.
+   */
+  resolvePricing(modelId: string | undefined): ModelPricing | undefined {
+    if (!modelId) return undefined
+    return this.learnedPricing.get(modelId) ?? this.getFallbackPricingFn?.(modelId)
+  }
+
+  private async persistLearnedPricing(): Promise<void> {
+    const filePath = this.resolvePricingFilePath()
+    const payload = {
+      version: 1,
+      updatedAt: this.now(),
+      models: Object.fromEntries(this.learnedPricing.entries()),
+    }
+    await this.enqueueWrite(async () => {
+      await mkdir(dirname(filePath), { recursive: true })
+      const tmpPath = `${filePath}.${process.pid}.tmp`
+      await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+      await rename(tmpPath, filePath)
+    })
+  }
+
+  private async loadLearnedPricing(): Promise<void> {
+    let raw: string
+    try {
+      raw = await readFile(this.resolvePricingFilePath(), 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+      throw error
+    }
+    try {
+      const parsed = JSON.parse(raw) as { models?: Record<string, ModelPricing> }
+      for (const [modelId, pricing] of Object.entries(parsed.models ?? {})) {
+        if (
+          pricing
+          && (
+            pricing.inputPer1M !== undefined
+            || pricing.cacheReadPer1M !== undefined
+            || pricing.cacheWritePer1M !== undefined
+            || pricing.outputPer1M !== undefined
+          )
+        ) {
+          this.learnedPricing.set(modelId, pricing)
+        }
+      }
+    } catch {
+      // A corrupt sidecar only costs us the learned prices; the static table still applies.
+    }
+  }
+
+  /**
+   * Reprice historical records that were written before any price was known.
+   * Records already carrying a reconciled or actual cost keep their figures.
+   * Returns the number of records whose cost changed.
+   */
+  repriceUnknownRecords(): number {
+    let changed = 0
+    const next: UsageRecord[] = []
+    for (const rec of this.records) {
+      if (rec.cost.source !== 'unknown' || rec.status !== 'success') {
+        next.push(rec)
+        continue
+      }
+      const pricing = this.resolvePricing(rec.model)
+      if (!pricing) {
+        next.push(rec)
+        continue
+      }
+      const repriced = calculateCost(rec.usage, pricing)
+      if (repriced.source === 'unknown') {
+        next.push(rec)
+        continue
+      }
+      next.push({ ...rec, cost: repriced })
+      changed += 1
+    }
+    if (changed > 0) this.records = next
+    return changed
   }
 
   private enqueueWrite(task: () => Promise<void>): Promise<void> {
     this.writeQueue = this.writeQueue.then(task, task)
     return this.writeQueue
+  }
+
+  /** Await every queued disk write. Used by tests and shutdown paths. */
+  async flushWrites(): Promise<void> {
+    await this.writeQueue.catch(() => undefined)
   }
 
   private pruneInMemory(now = this.now()): boolean {
@@ -783,6 +893,10 @@ export class UsageStore {
   }
 
   async load(): Promise<void> {
+    // Restore learned prices first: they are needed both for repricing history
+    // and for records written from now on.
+    await this.loadLearnedPricing().catch(() => undefined)
+
     const filePath = this.resolveLogFilePath()
     let raw: string
     try {
@@ -810,9 +924,13 @@ export class UsageStore {
     }
     loaded.sort((a, b) => a.timestamp - b.timestamp)
     this.records = loaded
+    const repriced = this.repriceUnknownRecords()
     const pruned = this.pruneInMemory()
-    if (pruned) {
+    if (pruned || repriced > 0) {
       await this.enqueueWrite(() => this.rewriteFileAtomic())
+      if (repriced > 0) {
+        this.onLog?.('info', `repriced ${repriced} historical usage records with known model prices`)
+      }
     }
   }
 
@@ -939,7 +1057,8 @@ export class UsageStore {
       }
     }
 
-    if (matched > 0) {
+    const repriced = this.repriceUnknownRecords()
+    if (matched > 0 || repriced > 0) {
       await this.enqueueWrite(() => this.rewriteFileAtomic())
     }
     return { matched, learnedModels }
@@ -949,7 +1068,7 @@ export class UsageStore {
     sub: SubscriptionConfigEntry,
     options: PluginOptions,
     resolveSecret: ResolveSecret,
-    fetchImpl: typeof fetch = fetch,
+    fetchImpl: typeof fetch = resolveDirectFetch(),
     limit = 50,
     signal?: AbortSignal,
   ): Promise<{ fetched: number; matched: number; learnedModels: number; error?: string }> {
@@ -995,7 +1114,7 @@ export class UsageStore {
   async syncAllBilling(
     options: PluginOptions,
     resolveSecret: ResolveSecret,
-    fetchImpl: typeof fetch = fetch,
+    fetchImpl: typeof fetch = resolveDirectFetch(),
     limit = 50,
     signal?: AbortSignal,
   ): Promise<BillingSyncResult> {

@@ -3,6 +3,7 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import { normalizeBaseUrl, resolveSubscriptionBaseUrl, resolveSubscriptionMaxConcurrency, type PluginOptions, type SubscriptionConfigEntry } from './config.ts'
 import { buildConfigExportBundle, parseConfigImportBundle } from './config-transfer.ts'
+import { resolveDirectFetch } from './http-client.ts'
 import { QuotaManager, type QuotaSnapshot } from './quota.ts'
 import { discoverWorkspaces, parseQuotaImportInput } from './quota-import.ts'
 import type { SubscriptionRouter } from './router.ts'
@@ -50,6 +51,15 @@ export interface OpenDesignStatusPayload {
   readonly activeAffinityCount: number
   readonly models: readonly LlmModelInfo[]
   readonly subscriptions: readonly SubscriptionStatusView[]
+  readonly diagnostics: CatalogDiagnosticsView
+  readonly warnings: readonly string[]
+}
+
+export interface CatalogDiagnosticsView {
+  readonly hasRemoteCatalog: boolean
+  readonly lastAttemptAt: number
+  readonly cachedModelCount: number
+  readonly discoveryErrors: Readonly<Record<string, string>>
 }
 
 export interface HttpApiDeps {
@@ -189,7 +199,51 @@ export async function buildStatusPayload(deps: HttpApiDeps): Promise<OpenDesignS
     activeAffinityCount: deps.router.activeAffinityCount(),
     models,
     subscriptions,
+    diagnostics: buildCatalogDiagnostics(deps),
+    warnings: collectWarnings(options, models, subscriptions, deps),
   }
+}
+
+function buildCatalogDiagnostics(deps: HttpApiDeps): CatalogDiagnosticsView {
+  const raw = deps.adapter.catalogDiagnostics()
+  return {
+    hasRemoteCatalog: raw.hasRemoteCatalog,
+    lastAttemptAt: raw.lastAttemptAt,
+    cachedModelCount: raw.cachedModelCount,
+    discoveryErrors: Object.fromEntries(raw.errors),
+  }
+}
+
+/**
+ * Human-readable reasons why a refresh produced no usable catalog. Without this
+ * a failed refresh looks identical to a successful one: the payload simply
+ * carries the built-in defaults and the UI reports success.
+ */
+function collectWarnings(
+  options: PluginOptions,
+  models: readonly LlmModelInfo[],
+  subscriptions: readonly SubscriptionStatusView[],
+  deps: HttpApiDeps,
+): string[] {
+  const warnings: string[] = []
+  const enabled = subscriptions.filter(sub => sub.enabled)
+  for (const sub of enabled) {
+    const discoveryError = deps.adapter.catalogDiagnostics().errors.get(sub.id)
+    if (discoveryError) warnings.push(`${sub.name}: /models 请求失败 — ${discoveryError}`)
+    const quota = sub.quota
+    if (quota.status === 'error' || quota.status === 'auth_error') {
+      warnings.push(`${sub.name}: 额度获取失败 — ${quota.error ?? quota.status}`)
+    }
+  }
+  if (models.length === 0) {
+    warnings.push('当前没有任何可用模型：请检查 API Key、Base URL 与出网连通性')
+  } else if (enabled.length > 0 && !deps.adapter.catalogDiagnostics().hasRemoteCatalog) {
+    warnings.push(`仅显示 ${models.length} 个内置默认模型，远端目录未成功加载`)
+  }
+  if (options.subscriptions.every(sub => !sub.enabled)) {
+    warnings.push('所有订阅均已停用')
+  }
+  return warnings
 }
 
 export function registerHttpApi(deps: HttpApiDeps): () => void {
@@ -301,7 +355,7 @@ export function registerHttpApi(deps: HttpApiDeps): () => void {
           })
         }
 
-        const modelsRes = await fetch(`${baseUrl}/models`, {
+        const modelsRes = await resolveDirectFetch()(`${baseUrl}/models`, {
           headers: {
             ...attributionHeaders(),
             accept: 'application/json',

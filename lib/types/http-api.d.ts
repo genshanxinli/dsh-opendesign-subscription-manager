@@ -45,6 +45,14 @@ export interface OpenDesignStatusPayload {
     readonly activeAffinityCount: number;
     readonly models: readonly LlmModelInfo[];
     readonly subscriptions: readonly SubscriptionStatusView[];
+    readonly diagnostics: CatalogDiagnosticsView;
+    readonly warnings: readonly string[];
+}
+export interface CatalogDiagnosticsView {
+    readonly hasRemoteCatalog: boolean;
+    readonly lastAttemptAt: number;
+    readonly cachedModelCount: number;
+    readonly discoveryErrors: Readonly<Record<string, string>>;
 }
 export interface HttpApiDeps {
     ctx: Context;

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { GenerateOptions, MessageId } from '@deepseek-ai/dsh-llm'
@@ -269,6 +269,97 @@ describe('UsageStore persistence, billing reconciliation, and queries', () => {
       })
       await reloaded.load()
       assert.equal(reloaded.query().records[0]?.cost.source, 'reconciled')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reprices unknown historical records from the fallback price table on load', async () => {
+    const { dir, file } = makeTempLogFile()
+    try {
+      const unknownRecord = makeRecord({
+        id: 'unpriced-1',
+        model: 'deepseek-v4.1-flash',
+        usage: { inputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000, reasoningTokens: 0 },
+        cost: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, currency: 'USD', source: 'unknown' },
+      })
+      writeFileSync(file, `${JSON.stringify(unknownRecord)}\n`, 'utf8')
+
+      const store = new UsageStore({
+        getOptions: () => makeOptions([]),
+        logFilePath: file,
+        getFallbackPricing: () => ({ inputPer1M: 0.3, cacheReadPer1M: 0.006, cacheWritePer1M: 0.3, outputPer1M: 1.2 }),
+      })
+      await store.load()
+
+      const rec = store.query().records[0]!
+      assert.equal(rec.cost.source, 'estimated')
+      assert.ok(Math.abs(rec.cost.total - 1.5) < 1e-9)
+      // The rewrite must be durable, not just in memory.
+      const persisted = JSON.parse(readFileSync(file, 'utf8').trim()) as UsageRecord
+      assert.equal(persisted.cost.source, 'estimated')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('leaves reconciled and failure records untouched when repricing history', async () => {
+    const { dir, file } = makeTempLogFile()
+    try {
+      const reconciled = makeRecord({
+        id: 'recon-1',
+        cost: { input: 0.1, cacheRead: 0, cacheWrite: 0, output: 0.2, total: 0.3, currency: 'USD', source: 'reconciled', walletChargedUsd: 0 },
+      })
+      const failed = makeRecord({
+        id: 'fail-1',
+        status: 'error',
+        cost: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0, currency: 'USD', source: 'unknown' },
+      })
+      writeFileSync(file, `${JSON.stringify(reconciled)}\n${JSON.stringify(failed)}\n`, 'utf8')
+
+      const store = new UsageStore({
+        getOptions: () => makeOptions([]),
+        logFilePath: file,
+        getFallbackPricing: () => ({ inputPer1M: 0.3, cacheReadPer1M: 0.006, cacheWritePer1M: 0.3, outputPer1M: 1.2 }),
+      })
+      await store.load()
+
+      const records = store.query().records
+      assert.equal(records.find(r => r.id === 'recon-1')?.cost.source, 'reconciled')
+      assert.equal(records.find(r => r.id === 'fail-1')?.cost.source, 'unknown')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists learned pricing so a restarted store keeps billing-derived rates', async () => {
+    const { dir, file } = makeTempLogFile()
+    try {
+      const first = new UsageStore({
+        getOptions: () => makeOptions([], { usageRetentionDays: 0, usageMaxRecords: 0 }),
+        logFilePath: file,
+      })
+      await first.load()
+      first.learnPricing('claude-haiku-5.5', {
+        inputPer1M: 0.1,
+        cacheReadPer1M: 0.01,
+        cacheWritePer1M: 0.125,
+        outputPer1M: 0.5,
+      })
+      await first.flushWrites()
+
+      const second = new UsageStore({
+        getOptions: () => makeOptions([]),
+        logFilePath: file,
+      })
+      // Simulates a fresh process: the in-memory map starts empty.
+      await second.load()
+      assert.deepEqual(second.getLearnedPricing('claude-haiku-5.5'), {
+        inputPer1M: 0.1,
+        cacheReadPer1M: 0.01,
+        cacheWritePer1M: 0.125,
+        outputPer1M: 0.5,
+      })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

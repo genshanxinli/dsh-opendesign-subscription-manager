@@ -4,3 +4,6 @@ node_modules/
 .env
 .env.*
 coverage/
+
+# agent scratch state (memory notes, eval fixtures) — never part of the plugin
+.deepseek-harness/

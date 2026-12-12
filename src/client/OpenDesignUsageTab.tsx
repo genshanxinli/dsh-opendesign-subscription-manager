@@ -259,6 +259,26 @@ function fmtPct(ratio: number): string {
   return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`
 }
 
+/**
+ * A call whose price is unknown has no amount to show. Rendering `$0.00` there
+ * read as "this call was free", which is precisely how the usage tab ended up
+ * claiming 4.4M input tokens cost nothing.
+ */
+function fmtCostAmount(cost: { total: number; source: string }): string {
+  if (cost.source === 'unknown') return '—'
+  return fmtUsd(cost.total)
+}
+
+/**
+ * Quota is only meaningful for a measured snapshot. `unconfigured` has no
+ * remote reading at all, and `error`/`auth_error` mean the last poll failed, so
+ * printing a percentage there invented the `100% error` row.
+ */
+function fmtQuotaRatio(snap: { status: string; remainingRatio: number }): string | undefined {
+  if (snap.status !== 'ok') return undefined
+  return fmtPct(snap.remainingRatio)
+}
+
 function shortSessionId(id?: string): string {
   if (!id) return ''
   if (id.length <= 22) return id
@@ -488,7 +508,15 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
     if (source === 'reconciled') return t('usageReconciledLabel')
     if (source === 'actual') return t('usageActualLabel')
     if (source === 'estimated') return t('usageEstimatedLabel')
-    return t('usageUnknownLabel')
+    return t('usageUnknownCostHint')
+  }
+
+  const quotaStatusLabel = (status: string): string => {
+    if (status === 'ok') return t('usageQuotaStatusOk')
+    if (status === 'error') return t('usageQuotaStatusError')
+    if (status === 'auth_error') return t('usageQuotaStatusAuthError')
+    if (status === 'unconfigured') return t('usageQuotaStatusUnconfigured')
+    return t('usageQuotaUnavailable')
   }
 
   const renderCallDetailsTable = (cacheKey: string) => {
@@ -549,7 +577,7 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
                 </div>
               </td>
               <td style={tdStyle}>
-                <div>{fmtUsd(c.cost.total)} <span style={{ fontSize: '10px', opacity: 0.7 }}>({costBadgeLabel(c.cost.source)})</span></div>
+                <div>{fmtCostAmount(c.cost)} <span style={{ fontSize: '10px', opacity: 0.7 }}>({costBadgeLabel(c.cost.source)})</span></div>
                 {c.cost.planContributionUsd !== undefined && (
                   <div style={{ fontSize: '10px', opacity: 0.75 }}>
                     {c.cost.usageType ?? 'plan'}: {fmtUsd(c.cost.planContributionUsd)}
@@ -557,10 +585,13 @@ export function OpenDesignUsageTab(props: OpenDesignUsageTabProps) {
                 )}
               </td>
               <td style={tdStyle}>
-                <div>{fmtPct(c.quotaAtCall.remainingRatio)}{c.quotaAtCall.windowLabel ? ` (${c.quotaAtCall.windowLabel})` : ''}</div>
+                <div>
+                  {fmtQuotaRatio(c.quotaAtCall) ?? <span style={{ opacity: 0.7 }}>{quotaStatusLabel(c.quotaAtCall.status)}</span>}
+                  {fmtQuotaRatio(c.quotaAtCall) && c.quotaAtCall.windowLabel ? ` (${c.quotaAtCall.windowLabel})` : ''}
+                </div>
                 <div style={{ fontSize: '10px', opacity: 0.7 }}>
                   {c.quotaAtCall.planTier ? `${c.quotaAtCall.planTier} · ` : ''}
-                  {c.quotaAtCall.balanceUsd !== undefined ? fmtUsd(c.quotaAtCall.balanceUsd) : c.quotaAtCall.status}
+                  {c.quotaAtCall.balanceUsd !== undefined ? fmtUsd(c.quotaAtCall.balanceUsd) : quotaStatusLabel(c.quotaAtCall.status)}
                 </div>
               </td>
             </tr>

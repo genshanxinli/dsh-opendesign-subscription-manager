@@ -4,6 +4,9 @@ export declare const zh: {
     readonly summary: "统一聚合多个 OpenDesign 订阅（API Key），缓存亲和优先并按剩余额度权重自动切换。";
     readonly refreshAll: "刷新额度与模型";
     readonly refreshing: "刷新中…";
+    readonly refreshDone: "刷新完成：{models} 个模型，{subs} 个订阅。";
+    readonly refreshWarnings: "刷新完成但有问题：";
+    readonly noModelsWarning: "当前没有任何可用模型：请检查 API Key、Base URL 与出网连通性。";
     readonly addSubscription: "添加订阅";
     readonly saveSettings: "保存配置";
     readonly saving: "保存中…";
@@ -81,6 +84,12 @@ export declare const zh: {
     readonly usageEstimatedLabel: "估算";
     readonly usageActualLabel: "精确";
     readonly usageUnknownLabel: "未知";
+    readonly usageUnknownCostHint: "未定价";
+    readonly usageQuotaStatusOk: "正常";
+    readonly usageQuotaStatusError: "额度查询失败";
+    readonly usageQuotaStatusAuthError: "凭证鉴权失败";
+    readonly usageQuotaStatusUnconfigured: "未配置额度接口";
+    readonly usageQuotaUnavailable: "未取得";
     readonly usageRequestsLabel: "请求次数 / 成功率";
     readonly usageTokensLabel: "Token 明细";
     readonly usageUncachedInput: "未缓存输入";

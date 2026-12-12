@@ -1,5 +1,6 @@
 import type { PluginOptions, SubscriptionConfigEntry } from './config.ts'
 import { normalizeBaseUrl } from './config.ts'
+import { resolveDirectFetch } from './http-client.ts'
 
 export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_error' | 'error'
 
@@ -38,11 +39,71 @@ export interface QuotaManagerOptions {
   resolveSecret: ResolveSecret
   fetchImpl?: typeof fetch
   now?: () => number
+  /** Per-attempt timeout for account API calls. Defaults to 10s. */
+  timeoutMs?: number
+  /** Retry attempts for transient network/DNS failures. Defaults to 2. */
+  retries?: number
 }
 
 function clampRatio(value: number): number {
   if (!Number.isFinite(value)) return 1
   return Math.max(0, Math.min(1, value))
+}
+
+export const QUOTA_FETCH_TIMEOUT_MS = 10_000
+export const QUOTA_FETCH_RETRIES = 2
+const QUOTA_RETRY_BASE_DELAY_MS = 400
+
+/**
+ * Network-level failures worth retrying. DNS lookups on this host flap
+ * (`getaddrinfo ENOTFOUND`) for a few seconds at a time, which used to turn a
+ * whole quota refresh into a permanent `error` snapshot.
+ */
+const TRANSIENT_ERROR_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_FAIL',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+
+function isTransientNetworkError(error: unknown): boolean {
+  const err = error as { code?: unknown; cause?: { code?: unknown }; message?: unknown } | null
+  if (!err) return false
+  const code = typeof err.code === 'string' ? err.code : undefined
+  const causeCode = typeof err.cause?.code === 'string' ? err.cause.code : undefined
+  if ((code && TRANSIENT_ERROR_CODES.has(code)) || (causeCode && TRANSIENT_ERROR_CODES.has(causeCode))) return true
+  const message = typeof err.message === 'string' ? err.message : ''
+  return /getaddrinfo|EAI_AGAIN|ECONNRESET|socket hang up|timed out/i.test(message)
+}
+
+function combineSignals(timeoutMs: number, parent?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController()
+  let onParentAbort: (() => void) | undefined
+  if (parent) {
+    if (parent.aborted) {
+      controller.abort(parent.reason)
+    } else {
+      onParentAbort = () => controller.abort(parent.reason)
+      parent.addEventListener('abort', onParentAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Quota request timed out after ${timeoutMs}ms`))
+  }, Math.max(100, timeoutMs))
+  // Keep it ref'd: `cleanup()` always clears it, and an unref'd timer would let
+  // the process exit while a hung request is still being awaited.
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (parent && onParentAbort) parent.removeEventListener('abort', onParentAbort)
+    },
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -255,11 +316,47 @@ export class QuotaManager {
   private readonly resolveSecret: ResolveSecret
   private readonly fetchImpl: typeof fetch
   private readonly now: () => number
+  private readonly timeoutMs: number
+  private readonly retries: number
 
   constructor(options: QuotaManagerOptions) {
     this.resolveSecret = options.resolveSecret
-    this.fetchImpl = options.fetchImpl ?? fetch
+    this.fetchImpl = resolveDirectFetch(options.fetchImpl)
     this.now = options.now ?? (() => Date.now())
+    this.timeoutMs = options.timeoutMs ?? QUOTA_FETCH_TIMEOUT_MS
+    this.retries = Math.max(0, options.retries ?? QUOTA_FETCH_RETRIES)
+  }
+
+  /**
+   * Account API call with a hard per-attempt timeout and retries for transient
+   * transport failures. Without this a single `getaddrinfo ENOTFOUND` blanked
+   * the quota panel for a full poll interval and, worse, wrote `error` into the
+   * snapshot that gets stamped onto every usage record.
+   */
+  private async fetchWithRetry(
+    url: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= this.retries; attempt += 1) {
+      if (signal?.aborted) throw signal.reason ?? new Error('Quota request aborted')
+      const { signal: attemptSignal, cleanup } = combineSignals(this.timeoutMs, signal)
+      try {
+        return await this.fetchImpl(url, { headers, signal: attemptSignal })
+      } catch (error) {
+        lastError = error
+        if (signal?.aborted) throw error
+        if (attempt >= this.retries || !isTransientNetworkError(error)) throw error
+        const delay = QUOTA_RETRY_BASE_DELAY_MS * (attempt + 1)
+        // Not unref'd on purpose: an awaited timer must keep the loop alive,
+        // otherwise a caller awaiting this promise can exit mid-backoff.
+        await new Promise(resolve => setTimeout(resolve, delay))
+      } finally {
+        cleanup()
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
   }
 
   getSnapshot(subscriptionId: string): QuotaSnapshot {
@@ -373,7 +470,7 @@ export class QuotaManager {
 
     try {
       if (hasCustomUrl && sub.quotaUrl) {
-        const res = await this.fetchImpl(sub.quotaUrl.trim(), { headers, signal })
+        const res = await this.fetchWithRetry(sub.quotaUrl.trim(), headers, signal)
         if (res.status === 401 || res.status === 403) {
           const snap: QuotaSnapshot = {
             subscriptionId: sub.id,
@@ -398,8 +495,8 @@ export class QuotaManager {
       const apiBase = normalizeBaseUrl(options.quotaApiBaseUrl)
       const wsId = encodeURIComponent(sub.workspaceId!.trim())
       const [walletRes, preflightRes] = await Promise.all([
-        this.fetchImpl(`${apiBase}/api/v1/workspaces/${wsId}/wallet/balance`, { headers, signal }),
-        this.fetchImpl(`${apiBase}/api/v1/workspaces/${wsId}/billing/preflight`, { headers, signal }).catch(() => undefined),
+        this.fetchWithRetry(`${apiBase}/api/v1/workspaces/${wsId}/wallet/balance`, headers, signal),
+        this.fetchWithRetry(`${apiBase}/api/v1/workspaces/${wsId}/billing/preflight`, headers, signal).catch(() => undefined),
       ])
 
       if (walletRes.status === 401 || walletRes.status === 403) {
@@ -425,10 +522,15 @@ export class QuotaManager {
       return snap
     } catch (error) {
       const previous = this.snapshots.get(sub.id)
+      // Never invent a healthy ratio on failure: the old code fell back to `1`,
+      // which rendered as `100% error` and made a transport blip look like an
+      // empty account. Keep a previously measured ratio only when we have one,
+      // otherwise report 0 and let the UI show the status instead of a number.
+      const fallbackRatio = previous?.status === 'ok' ? previous.remainingRatio : 0
       const snap: QuotaSnapshot = {
         subscriptionId: sub.id,
         status: 'error',
-        remainingRatio: previous?.remainingRatio ?? 1,
+        remainingRatio: fallbackRatio,
         ...(previous?.remainingAmount === undefined ? {} : { remainingAmount: previous.remainingAmount }),
         ...(previous?.limitAmount === undefined ? {} : { limitAmount: previous.limitAmount }),
         ...(previous?.planTier === undefined ? {} : { planTier: previous.planTier }),

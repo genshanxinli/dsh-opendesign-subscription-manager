@@ -2,20 +2,22 @@ import { randomUUID } from 'node:crypto'
 import {
   LlmAdapter,
   LlmError,
+  resolveRetryPolicy,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
   type LlmResolvedModelInfo,
   type ReasoningEffortId,
+  type ResolvedRetryPolicy,
   type StreamChunk,
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
 import type { ModelConfigEntry, ModelPricing, PluginOptions, ProtocolKind } from './config.ts'
-import { resolveProtocolForRequest, resolveSubscriptionBaseUrl } from './config.ts'
+import { lookupFallbackPricing, resolveProtocolForRequest, resolveSubscriptionBaseUrl } from './config.ts'
 import type { AttachmentStoreLike, ResolvedImageContext } from './protocols/images.ts'
 import { MAX_REQUEST_IMAGE_BYTES, resolveRequestImages } from './protocols/images.ts'
 import type { QuotaManager, ResolveSecret } from './quota.ts'
-import type { SubscriptionRouter } from './router.ts'
+import { isTransientFailureSignal, type FailureContext, type SubscriptionRouter } from './router.ts'
 import {
   DEFAULT_REASONING_EFFORTS,
   discoverUnifiedModels,
@@ -61,6 +63,45 @@ const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60_000
 const FAILURE_RETRY_COOLDOWN_MS = 10_000
 const DEFAULT_MAX_TRANSIENT_RETRIES = 2
 
+/**
+ * Transport/gateway faults that say nothing about the subscription's health. Marking them
+ * transient keeps the router from purging every affinity pin the subscription holds, which
+ * would cool all other live sessions down and burn their prompt cache.
+ */
+export function isTransientAdapterFailure(
+  error: unknown,
+  statusCode: number | undefined,
+  aborted: boolean,
+): boolean {
+  // A caller-side abort is not an upstream fault; it must not be reclassified as transient.
+  if (aborted) return false
+  // Credential/quota rejections are subscription-level even when they look like timeouts.
+  if (statusCode === 401 || statusCode === 402 || statusCode === 403) return false
+  if (statusCode === 408 || statusCode === 502 || statusCode === 503 || statusCode === 504) return true
+  const message = error instanceof Error ? error.message : String(error)
+  if (isTransientFailureSignal({ message, ...(statusCode !== undefined ? { statusCode } : {}) })) return true
+  // Transport faults the message regex misses ("fetch failed", "other side closed",
+  // "connection reset") are already recognised by the retry-delay extractor; a 429 with a
+  // concurrency hint stays a rate-limit problem, not a transport blip.
+  return statusCode !== 429 && extractTransientRetryDelayMs(error) !== undefined
+}
+
+/**
+ * Hosts sometimes hand the adapter a fully qualified model id (`opendesign/<model>`)
+ * because the runtime advertises provider-qualified ids in some surfaces. Upstream only
+ * knows the bare id, so the prefix must be stripped before any catalog lookup or HTTP
+ * request — otherwise every turn 404s. Only a leading `PROVIDER_ID/` is removed; real
+ * vendor slashes (`meta-llama/Llama-3-70B`) stay untouched.
+ */
+export function normalizeModelId(model: string): string {
+  const trimmed = model.trim()
+  const prefix = `${PROVIDER_ID}/`
+  if (trimmed.length <= prefix.length) return trimmed
+  if (!trimmed.toLowerCase().startsWith(prefix)) return trimmed
+  const bare = trimmed.slice(prefix.length)
+  return bare === '' ? trimmed : bare
+}
+
 function computeCatalogSignature(
   models: readonly LlmModelInfo[],
   metadataById: ReadonlyMap<string, ModelConfigEntry>,
@@ -85,6 +126,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
   private cachedModels: LlmModelInfo[] = []
   private cachedMeta = new Map<string, ModelConfigEntry>()
   private lastGoodRemoteBySub = new Map<string, ModelConfigEntry[]>()
+  private lastRemoteErrors = new Map<string, string>()
   private hasRemoteCatalog = false
   private cacheFetchedAt = 0
   private lastAttemptAt = 0
@@ -104,11 +146,48 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     this.lastAttemptAt = 0
   }
 
+  /**
+   * Per-subscription model-discovery failures from the most recent attempt.
+   * Used by the HTTP API to surface "refresh did nothing" instead of silently
+   * returning the built-in default catalog.
+   */
+  catalogDiagnostics(): {
+    hasRemoteCatalog: boolean
+    lastAttemptAt: number
+    cachedModelCount: number
+    errors: ReadonlyMap<string, string>
+  } {
+    return {
+      hasRemoteCatalog: this.hasRemoteCatalog,
+      lastAttemptAt: this.lastAttemptAt,
+      cachedModelCount: this.cachedModels.length,
+      errors: this.lastRemoteErrors,
+    }
+  }
+
   override providerInfo(provider: string): LlmProviderInfo {
     const options = this.deps.getOptions()
     return {
       id: provider,
       name: provider === PROVIDER_ID ? (options.providerName || 'OpenDesign') : provider,
+    }
+  }
+
+  /**
+   * Provider-owned model-request retry policy. `undefined` keeps the runtime's
+   * normal policy (five retries); `mode: 'always'` retries every failure until
+   * success, cancellation, or disposal. An unusable configuration degrades to
+   * the runtime default instead of failing provider registration.
+   */
+  override providerRetryPolicy(_provider: string): ResolvedRetryPolicy | undefined {
+    try {
+      const configured = this.deps.getOptions().retryPolicy
+      return configured === undefined
+        ? undefined
+        : resolveRetryPolicy(configured, 'opendesign: provider retryPolicy')
+    } catch (error) {
+      this.deps.onLog?.('warn', `invalid retryPolicy ignored: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
     }
   }
 
@@ -138,8 +217,12 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
           for (const res of result.remoteResults) {
             if (res.ok && res.models.length > 0) {
               this.lastGoodRemoteBySub.set(res.subscriptionId, res.models)
+              this.lastRemoteErrors.delete(res.subscriptionId)
             } else if (res.error) {
+              this.lastRemoteErrors.set(res.subscriptionId, res.error)
               this.deps.onLog?.('warn', `Model discovery failed for subscription=${res.subscriptionId}: ${res.error}`)
+            } else {
+              this.lastRemoteErrors.delete(res.subscriptionId)
             }
           }
 
@@ -216,10 +299,11 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     _signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
     await this.ensureCatalog(false)
+    const modelId = normalizeModelId(model)
     const options = this.deps.getOptions()
-    const meta = this.cachedMeta.get(model)
-      ?? options.defaultModels.find(m => m.id === model)
-      ?? options.subscriptions.flatMap(s => s.models ?? []).find(m => m.id === model)
+    const meta = this.cachedMeta.get(modelId)
+      ?? options.defaultModels.find(m => m.id === modelId)
+      ?? options.subscriptions.flatMap(s => s.models ?? []).find(m => m.id === modelId)
 
     const efforts = meta?.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS
     const effortLabels: Record<string, string> = {
@@ -229,19 +313,26 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       high: 'High',
       max: 'Max',
     }
-    const defaultEffort = efforts.includes('high')
-      ? ('high' as ReasoningEffortId)
-      : efforts.length > 0
-        ? (efforts[0] as ReasoningEffortId)
-        : undefined
+    const isDeepSeek = modelId.toLowerCase().startsWith('deepseek-')
+    const defaultEffort = (isDeepSeek && efforts.includes('max'))
+      ? ('max' as ReasoningEffortId)
+      : efforts.includes('high')
+        ? ('high' as ReasoningEffortId)
+        : efforts.length > 0
+          ? (efforts[0] as ReasoningEffortId)
+          : undefined
 
-    const supportsImages = meta?.supportsImages ?? (isKnownMultimodalModelId(model) ? true : undefined)
+    const supportsImages = meta?.supportsImages ?? (isKnownMultimodalModelId(modelId) ? true : undefined)
     const inputModalities = toInputModalities(supportsImages)
 
     const resolved: LlmResolvedModelInfo = {
       provider,
+      // The runtime validates `resolved.id === model` verbatim (dsh-llm
+      // `normalizeModelInfo` → INVALID_MODEL_INFO), so echo the caller's exact string
+      // and keep the bare id internal. Stripping here would reject any caller that
+      // still passes `opendesign/<model>`.
       id: model,
-      name: meta?.name ?? model,
+      name: meta?.name ?? modelId,
       ...(meta?.contextWindow !== undefined ? { context: { contextWindow: meta.contextWindow } } : {}),
       ...(meta?.maxTokens !== undefined ? { defaultMaxTokens: meta.maxTokens } : {}),
       ...(inputModalities ? { inputModalities: [...inputModalities] } : {}),
@@ -286,7 +377,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     if (def?.pricing) return def.pricing
     const learned = this.deps.usageStore?.getLearnedPricing(modelId)
     if (learned) return learned
-    return this.cachedMeta.get(modelId)?.pricing
+    return this.cachedMeta.get(modelId)?.pricing ?? lookupFallbackPricing(modelId)
   }
 
   private streamProtocol(
@@ -328,7 +419,13 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     }
   }
 
-  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+  override async *stream(rawOptions: GenerateOptions): AsyncIterable<StreamChunk> {
+    // Normalize once at the entry point so routing, protocol selection, the upstream
+    // payload, and usage records all agree on the bare model id.
+    const normalizedModel = normalizeModelId(rawOptions.model)
+    const options: GenerateOptions = normalizedModel === rawOptions.model
+      ? rawOptions
+      : { ...rawOptions, model: normalizedModel }
     const pluginOptions = this.deps.getOptions()
     const enabledCount = pluginOptions.subscriptions.filter(s => s.enabled).length
     if (enabledCount === 0) {
@@ -488,6 +585,10 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
           pluginOptions,
           undefined,
           401,
+          // A missing credential is a subscription-level fault: pass the failing slot and
+          // status so the router takes its hard-failure path (purge every pin of this
+          // subscription) instead of guessing from the message text alone.
+          { sessionKey, statusCode: 401 },
         )
         emitUsageRecord('error', 401, msg)
         lastError = new LlmError(
@@ -518,7 +619,8 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
       }
 
       const activeSessionId = options.sessionId ? String(options.sessionId) : undefined
-      this.deps.router.beginRequest(subscription.id, activeSessionId)
+      const activePurpose = options.purpose ? String(options.purpose) : undefined
+      this.deps.router.beginRequest(subscription.id, activeSessionId, activePurpose)
       try {
         for await (const chunk of this.streamProtocol(
           protocol,
@@ -565,11 +667,30 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
           || (error instanceof DOMException && error.name === 'AbortError')
         const transientDelayMs = !emittedOutput ? extractTransientRetryDelayMs(error) : undefined
         const effectiveRetryAfterMs = retryAfterMs ?? transientDelayMs
-        this.deps.router.recordFailure(subscription.id, message, pluginOptions, effectiveRetryAfterMs, status)
+        // A caller-side abort (user cancel / ESC) is not a subscription fault: it says nothing
+        // about the credentials or the upstream. Recording it would cool the subscription down
+        // and — because an abort is deliberately not "transient" — take the hard-failure path
+        // that purges every affinity pin this subscription holds, burning the prompt cache of
+        // every other live session for a turn the user simply cancelled.
+        if (!isAbort) {
+          const failure: FailureContext = {
+            sessionKey,
+            ...(status !== undefined ? { statusCode: status } : {}),
+            ...(isTransientAdapterFailure(error, status, isAbort) ? { transient: true } : {}),
+          }
+          this.deps.router.recordFailure(
+            subscription.id,
+            message,
+            pluginOptions,
+            effectiveRetryAfterMs,
+            status,
+            failure,
+          )
+        }
         emitUsageRecord(isAbort ? 'aborted' : 'error', status, message)
 
         // Only failover seamlessly before any content/block chunk has been yielded downstream.
-        if (!emittedOutput && isRetryableFailoverError(error)) {
+        if (!isAbort && !emittedOutput && isRetryableFailoverError(error)) {
           if (excluded.size < enabledCount) {
             this.deps.onLog?.(
               'warn',
@@ -583,7 +704,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
         }
         throw error
       } finally {
-        this.deps.router.endRequest(subscription.id, activeSessionId)
+        this.deps.router.endRequest(subscription.id, activeSessionId, activePurpose)
         if (!recorded && !finishedOk) {
           emitUsageRecord('aborted', undefined, 'Stream cancelled by caller')
         }

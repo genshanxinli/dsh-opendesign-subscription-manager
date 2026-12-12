@@ -265,7 +265,7 @@ describe('Protocols, Failover & Unified Catalog', () => {
       resolved.reasoning?.efforts.map(e => e.id),
       ['off', 'low', 'medium', 'high', 'max'],
     )
-    assert.equal(resolved.reasoning?.defaultEffort, 'high')
+    assert.equal(resolved.reasoning?.defaultEffort, 'max')
   })
 
   it('marks explicit text-only remote models as text-only and leaves unknown models undefined', async () => {
@@ -895,7 +895,9 @@ describe('Protocols, Failover & Unified Catalog', () => {
     const list = await adapter.listModels('opendesign')
     assert.deepEqual(
       list.map(m => m.id),
-      ['deepseek-v4.1-flash', 'claude-sonnet-4-5', 'gateway-model', 'gpt-5'],
+      // Remote catalog ids first (discovery merge order), then built-in defaults still
+      // missing from it: eco carries fallback pricing but no remote declaration here.
+      ['deepseek-v4.1-flash', 'claude-sonnet-4-5', 'gateway-model', 'gpt-5', 'deepseek-v4.1-flash-eco'],
     )
 
     // Remote 1M metadata is NOT overwritten by legacy defaultModels (131072 / 16384)

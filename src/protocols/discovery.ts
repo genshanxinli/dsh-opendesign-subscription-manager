@@ -2,6 +2,7 @@ import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import type { ModelConfigEntry, ModelPricing, PluginOptions, SubscriptionConfigEntry } from '../config.ts'
 import { resolveSubscriptionBaseUrl } from '../config.ts'
 import type { ResolveSecret } from '../quota.ts'
+import { resolveDirectFetch } from '../http-client.ts'
 
 export const PROVIDER_ID = 'opendesign'
 
@@ -330,7 +331,7 @@ export async function fetchSubscriptionModelsDetailed(
   sub: SubscriptionConfigEntry,
   options: PluginOptions,
   resolveSecret: ResolveSecret,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = resolveDirectFetch(),
   signal?: AbortSignal,
   timeoutMs = MODEL_DISCOVERY_TIMEOUT_MS,
 ): Promise<SubscriptionModelFetchResult> {
@@ -427,7 +428,7 @@ export async function fetchSubscriptionModels(
   sub: SubscriptionConfigEntry,
   options: PluginOptions,
   resolveSecret: ResolveSecret,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = resolveDirectFetch(),
   signal?: AbortSignal,
   timeoutMs = MODEL_DISCOVERY_TIMEOUT_MS,
 ): Promise<ModelConfigEntry[]> {
@@ -442,7 +443,7 @@ export async function fetchSubscriptionModels(
 export async function discoverUnifiedModels(
   options: PluginOptions,
   resolveSecret: ResolveSecret,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = resolveDirectFetch(),
   signal?: AbortSignal,
   previousRemoteBySub?: ReadonlyMap<string, readonly ModelConfigEntry[]>,
   timeoutMs = MODEL_DISCOVERY_TIMEOUT_MS,

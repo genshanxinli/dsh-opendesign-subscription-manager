@@ -1,3 +1,4 @@
+import { RetryPolicySchema, type RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 
 export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses'
@@ -49,6 +50,8 @@ export interface PluginOptions {
   cooldownMaxMs: number
   quotaPollIntervalMs: number
   subagentPriorityDispatch?: boolean
+  /** Provider-owned model-request retry policy; omission uses normal mode with five retries. */
+  retryPolicy?: RetryPolicyConfig
   usageTrackingEnabled?: boolean
   usageLogDir?: string
   usageRetentionDays?: number
@@ -108,6 +111,17 @@ export const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[] = [
     reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
   },
   {
+    // Eco shares flash's window, output cap, and effort ladder but trades reasoning depth
+    // for latency. Without this entry the model still resolves (it has fallback pricing),
+    // yet `defaultMaxTokens` stays undefined and no `max_tokens` is sent upstream.
+    id: 'deepseek-v4.1-flash-eco',
+    name: 'DeepSeek V4.1 Flash Eco',
+    contextWindow: 1048000,
+    maxTokens: 128000,
+    supportsImages: true,
+    reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
+  },
+  {
     id: 'claude-sonnet-4-5',
     name: 'Claude Sonnet 4.5',
     protocol: 'anthropic-messages',
@@ -127,6 +141,36 @@ export const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[] = [
   },
 ]
 
+/**
+ * Fallback list prices for OpenDesign models, in USD per 1M tokens.
+ *
+ * The upstream `/v1/models` catalog publishes no price fields at all, so without
+ * a local table every call would end up with `cost.source === 'unknown'` and the
+ * usage tab would report `$0.00` for real traffic. These figures come from the
+ * authoritative numbers OpenDesign returns for already-reconciled billing
+ * entries (`unitPrices`), so they agree with what the account is actually
+ * charged. Values learned from live billing reconciliation always win over this
+ * table.
+ */
+export const FALLBACK_MODEL_PRICING: Record<string, ModelPricing> = {
+  'deepseek-v4.1-flash': { inputPer1M: 0.3, cacheReadPer1M: 0.006, cacheWritePer1M: 0.3, outputPer1M: 1.2, currency: 'USD' },
+  'deepseek-v4.1-flash-eco': { inputPer1M: 0.3, cacheReadPer1M: 0.006, cacheWritePer1M: 0.3, outputPer1M: 1.2, currency: 'USD' },
+  'claude-haiku-5.5': { inputPer1M: 0.1, cacheReadPer1M: 0.01, cacheWritePer1M: 0.125, outputPer1M: 0.5, currency: 'USD' },
+  'claude-sonnet-4-5': { inputPer1M: 3, cacheReadPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15, currency: 'USD' },
+  'gpt-5': { inputPer1M: 1.25, cacheReadPer1M: 0.125, cacheWritePer1M: 1.25, outputPer1M: 10, currency: 'USD' },
+}
+
+export function lookupFallbackPricing(modelId: string | undefined): ModelPricing | undefined {
+  if (!modelId) return undefined
+  const direct = FALLBACK_MODEL_PRICING[modelId]
+  if (direct) return direct
+  const lower = modelId.toLowerCase()
+  for (const [id, pricing] of Object.entries(FALLBACK_MODEL_PRICING)) {
+    if (id.toLowerCase() === lower) return pricing
+  }
+  return undefined
+}
+
 export type Config = {
   [K in keyof PluginOptions]: PluginOptions[K] | { get(): PluginOptions[K] }
 }
@@ -141,6 +185,7 @@ export const Config = z.object({
   cooldownMaxMs: z.number().min(5000).default(900_000).volatile(),
   quotaPollIntervalMs: z.number().min(10_000).default(120_000).volatile(),
   subagentPriorityDispatch: z.boolean().default(true).volatile(),
+  retryPolicy: RetryPolicySchema.volatile(),
   usageTrackingEnabled: z.boolean().default(true).volatile(),
   usageLogDir: z.string().default('').volatile(),
   usageRetentionDays: z.number().min(0).default(30).volatile(),
@@ -168,6 +213,7 @@ export function readPluginOptions(config: Config | PluginOptions): PluginOptions
     cooldownMaxMs: unwrapVolatile(c.cooldownMaxMs as number),
     quotaPollIntervalMs: unwrapVolatile(c.quotaPollIntervalMs as number),
     subagentPriorityDispatch: unwrapVolatile(c.subagentPriorityDispatch as boolean) ?? true,
+    retryPolicy: unwrapVolatile(c.retryPolicy as RetryPolicyConfig | undefined),
     usageTrackingEnabled: unwrapVolatile(c.usageTrackingEnabled as boolean) ?? true,
     usageLogDir: unwrapVolatile(c.usageLogDir as string) ?? '',
     usageRetentionDays: unwrapVolatile(c.usageRetentionDays as number) ?? 30,

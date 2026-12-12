@@ -1,9 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { resolveCredentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
+import type { ResolvedRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-client-connection'
-import { Config, readPluginOptions, type PluginOptions } from './config.ts'
+import { Config, lookupFallbackPricing, readPluginOptions, type PluginOptions } from './config.ts'
 import { QuotaManager } from './quota.ts'
 import { SubscriptionRouter } from './router.ts'
 import { OpenDesignLlmAdapter } from './adapter.ts'
@@ -13,7 +14,14 @@ import type { AttachmentStoreLike } from './protocols/images.ts'
 import { UsageStore } from './usage-store.ts'
 import { createSessionMetadataResolver } from './session-meta.ts'
 
-export { Config, DEFAULT_MAX_CONCURRENCY, DEFAULT_OPENDESIGN_MODELS, resolveSubscriptionMaxConcurrency } from './config.ts'
+export {
+  Config,
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_OPENDESIGN_MODELS,
+  FALLBACK_MODEL_PRICING,
+  lookupFallbackPricing,
+  resolveSubscriptionMaxConcurrency,
+} from './config.ts'
 export {
   CONFIG_EXPORT_FORMAT,
   CONFIG_EXPORT_VERSION,
@@ -119,6 +127,7 @@ export function apply(ctx: Context, config: Config): void {
   const sessionMeta = createSessionMetadataResolver(ctx)
   const usageStore = new UsageStore({
     getOptions,
+    getFallbackPricing: modelId => lookupFallbackPricing(modelId),
     resolveSessionMetadata: sessionId => sessionMeta.resolveAsync(sessionId),
     resolveSessionMetadataSync: sessionId => sessionMeta.resolveSync(sessionId),
     onLog: (level, message) => {
@@ -154,8 +163,11 @@ export function apply(ctx: Context, config: Config): void {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
   })
 
-  // Register single OpenDesign provider route & configurable provider entry
-  ctx.llm.registerAdapter([PROVIDER_ID], adapter)
+  // Register single OpenDesign provider route & configurable provider entry.
+  // A registration captures the provider-owned retry policy, so a live
+  // retryPolicy change only takes effect after the route is re-registered.
+  const registration = ctx.llm.registerAdapter([PROVIDER_ID], adapter)
+  let registeredRetryPolicy = adapter.providerRetryPolicy(PROVIDER_ID)
   ctx.llm.registerConfigurableProviders([
     {
       provider: PROVIDER_ID,
@@ -226,8 +238,18 @@ export function apply(ctx: Context, config: Config): void {
 
   // Invalidate model cache & refresh quotas whenever configuration changes live
   ctx.on('loader/volatile-update', () => {
+    const nextRetryPolicy = adapter.providerRetryPolicy(PROVIDER_ID)
+    if (!sameRetryPolicy(nextRetryPolicy, registeredRetryPolicy)) {
+      registration.replace([PROVIDER_ID])
+      registeredRetryPolicy = nextRetryPolicy
+    }
     adapter.invalidateModelCache()
     ctx.emit('llm/models-updated', PROVIDER_ID)
     void runQuotaRefresh()
   })
+}
+
+/** Compare two resolved retry policies by their plain serialized form. */
+function sameRetryPolicy(a: ResolvedRetryPolicy | undefined, b: ResolvedRetryPolicy | undefined): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
 }

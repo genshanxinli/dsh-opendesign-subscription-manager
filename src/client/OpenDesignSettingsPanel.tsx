@@ -93,6 +93,13 @@ interface StatusPayload {
   providerId: string
   providerName: string
   cacheTtlMs: number
+  diagnostics?: {
+    hasRemoteCatalog: boolean
+    lastAttemptAt: number
+    cachedModelCount: number
+    discoveryErrors: Record<string, string>
+  }
+  warnings?: string[]
   activeAffinityCount: number
   models: Array<{ id: string; name: string }>
   subscriptions: SubscriptionStatusView[]
@@ -431,7 +438,21 @@ export function OpenDesignSettingsPanel(props: OpenDesignSettingsPanelProps) {
         body: '{}',
       })
       if (res.ok && res.data) {
+        const warnings = [...(res.data.warnings ?? [])]
+        if (res.data.models.length === 0) {
+          warnings.unshift(t('noModelsWarning'))
+        }
         setStatus(res.data)
+        if (warnings.length > 0) {
+          setNotice({ kind: 'err', text: `${t('refreshWarnings')} ${warnings.join(' / ')}` })
+        } else {
+          setNotice({
+            kind: 'ok',
+            text: t('refreshDone')
+              .replace('{models}', String(res.data.models.length))
+              .replace('{subs}', String(res.data.subscriptions.length)),
+          })
+        }
       } else {
         setNotice({
           kind: 'err',

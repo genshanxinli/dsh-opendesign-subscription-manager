@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { Config } from './config.ts';
-export { Config, DEFAULT_MAX_CONCURRENCY, DEFAULT_OPENDESIGN_MODELS, resolveSubscriptionMaxConcurrency } from './config.ts';
+export { Config, DEFAULT_MAX_CONCURRENCY, DEFAULT_OPENDESIGN_MODELS, FALLBACK_MODEL_PRICING, lookupFallbackPricing, resolveSubscriptionMaxConcurrency, } from './config.ts';
 export { CONFIG_EXPORT_FORMAT, CONFIG_EXPORT_VERSION, buildConfigExportBundle, parseConfigImportBundle, } from './config-transfer.ts';
 export type { ExportedConfigBundle, ParsedConfigImport } from './config-transfer.ts';
 export type { ModelConfigEntry, ModelPricing, PluginOptions, ProtocolKind, SubscriptionConfigEntry, } from './config.ts';

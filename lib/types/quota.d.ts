@@ -32,7 +32,13 @@ export interface QuotaManagerOptions {
     resolveSecret: ResolveSecret;
     fetchImpl?: typeof fetch;
     now?: () => number;
+    /** Per-attempt timeout for account API calls. Defaults to 10s. */
+    timeoutMs?: number;
+    /** Retry attempts for transient network/DNS failures. Defaults to 2. */
+    retries?: number;
 }
+export declare const QUOTA_FETCH_TIMEOUT_MS = 10000;
+export declare const QUOTA_FETCH_RETRIES = 2;
 /**
  * Format a stored session token or cookie string into a valid HTTP `Cookie` header.
  * Note: Better-Auth session tokens frequently end with base64 `=` padding, so
@@ -48,7 +54,16 @@ export declare class QuotaManager {
     private readonly resolveSecret;
     private readonly fetchImpl;
     private readonly now;
+    private readonly timeoutMs;
+    private readonly retries;
     constructor(options: QuotaManagerOptions);
+    /**
+     * Account API call with a hard per-attempt timeout and retries for transient
+     * transport failures. Without this a single `getaddrinfo ENOTFOUND` blanked
+     * the quota panel for a full poll interval and, worse, wrote `error` into the
+     * snapshot that gets stamped onto every usage record.
+     */
+    private fetchWithRetry;
     getSnapshot(subscriptionId: string): QuotaSnapshot;
     getAllSnapshots(subscriptions: readonly SubscriptionConfigEntry[]): QuotaSnapshot[];
     setSnapshot(snapshot: QuotaSnapshot): void;

@@ -233,6 +233,12 @@ export interface UsageStoreOptions {
     logFilePath?: string;
     now?: () => number;
     onLog?: (level: 'info' | 'warn', message: string) => void;
+    /**
+     * Static list-price lookup used as the last resort once a model has no
+     * configured and no learned price. Supplying it is what keeps historical
+     * `unknown` records repricable after the fact.
+     */
+    getFallbackPricing?: (modelId: string) => ModelPricing | undefined;
     resolveSessionMetadata?: (sessionId: string) => Promise<SessionContextMetadata | undefined> | SessionContextMetadata | undefined;
     resolveSessionMetadataSync?: (sessionId: string) => SessionContextMetadata | undefined;
 }
@@ -258,6 +264,7 @@ export declare class UsageStore {
     private readonly onLog?;
     private readonly resolveSessionMetadataFn?;
     private readonly resolveSessionMetadataSyncFn?;
+    private readonly getFallbackPricingFn?;
     private records;
     private readonly learnedPricing;
     private readonly sessionMetaCache;
@@ -267,9 +274,29 @@ export declare class UsageStore {
     private getMetaSync;
     resolveMetadataForRecords(records?: readonly UsageRecord[]): Promise<void>;
     resolveLogFilePath(): string;
+    /**
+     * Sidecar holding prices learned from remote billing reconciliation. It lives
+     * next to `records.jsonl` so a single usage directory stays self-contained.
+     */
+    resolvePricingFilePath(): string;
     getLearnedPricing(modelId: string): ModelPricing | undefined;
     learnPricing(modelId: string, pricing: ModelPricing): boolean;
+    /**
+     * Price for a model: learned from billing first (authoritative), then the
+     * static list-price table. Returns undefined when neither is available.
+     */
+    resolvePricing(modelId: string | undefined): ModelPricing | undefined;
+    private persistLearnedPricing;
+    private loadLearnedPricing;
+    /**
+     * Reprice historical records that were written before any price was known.
+     * Records already carrying a reconciled or actual cost keep their figures.
+     * Returns the number of records whose cost changed.
+     */
+    repriceUnknownRecords(): number;
     private enqueueWrite;
+    /** Await every queued disk write. Used by tests and shutdown paths. */
+    flushWrites(): Promise<void>;
     private pruneInMemory;
     private rewriteFileAtomic;
     load(): Promise<void>;

@@ -1,3 +1,4 @@
+import { type RetryPolicyConfig } from '@deepseek-ai/dsh-llm';
 import z from '@deepseek-ai/schemastery';
 export type ProtocolKind = 'openai-completions' | 'anthropic-messages' | 'openai-responses';
 export interface ModelPricing {
@@ -43,6 +44,8 @@ export interface PluginOptions {
     cooldownMaxMs: number;
     quotaPollIntervalMs: number;
     subagentPriorityDispatch?: boolean;
+    /** Provider-owned model-request retry policy; omission uses normal mode with five retries. */
+    retryPolicy?: RetryPolicyConfig;
     usageTrackingEnabled?: boolean;
     usageLogDir?: string;
     usageRetentionDays?: number;
@@ -51,6 +54,19 @@ export interface PluginOptions {
     subscriptions: SubscriptionConfigEntry[];
 }
 export declare const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[];
+/**
+ * Fallback list prices for OpenDesign models, in USD per 1M tokens.
+ *
+ * The upstream `/v1/models` catalog publishes no price fields at all, so without
+ * a local table every call would end up with `cost.source === 'unknown'` and the
+ * usage tab would report `$0.00` for real traffic. These figures come from the
+ * authoritative numbers OpenDesign returns for already-reconciled billing
+ * entries (`unitPrices`), so they agree with what the account is actually
+ * charged. Values learned from live billing reconciliation always win over this
+ * table.
+ */
+export declare const FALLBACK_MODEL_PRICING: Record<string, ModelPricing>;
+export declare function lookupFallbackPricing(modelId: string | undefined): ModelPricing | undefined;
 export type Config = {
     [K in keyof PluginOptions]: PluginOptions[K] | {
         get(): PluginOptions[K];
