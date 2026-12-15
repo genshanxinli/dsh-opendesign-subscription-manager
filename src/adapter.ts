@@ -13,7 +13,7 @@ import {
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
 import type { ModelConfigEntry, ModelPricing, PluginOptions, ProtocolKind } from './config.ts'
-import { lookupFallbackPricing, resolveProtocolForRequest, resolveSubscriptionBaseUrl } from './config.ts'
+import { lookupFallbackModelMetadata, lookupFallbackPricing, resolveProtocolForRequest, resolveSubscriptionBaseUrl } from './config.ts'
 import type { AttachmentStoreLike, ResolvedImageContext } from './protocols/images.ts'
 import { MAX_REQUEST_IMAGE_BYTES, resolveRequestImages } from './protocols/images.ts'
 import type { QuotaManager, ResolveSecret } from './quota.ts'
@@ -132,6 +132,7 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
   private lastAttemptAt = 0
   private catalogSignature = ''
   private inflightDiscovery: Promise<void> | undefined
+  private warnedMissingMaxTokens = new Set<string>()
 
   constructor(deps: OpenDesignAdapterDeps) {
     super()
@@ -251,6 +252,17 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
           }
 
           const nextSignature = computeCatalogSignature(this.cachedModels, this.cachedMeta)
+          for (const [id, meta] of this.cachedMeta.entries()) {
+            if (meta.maxTokens !== undefined) {
+              this.warnedMissingMaxTokens.delete(id)
+            } else if (!this.warnedMissingMaxTokens.has(id)) {
+              this.warnedMissingMaxTokens.add(id)
+              this.deps.onLog?.(
+                'warn',
+                `Model "${id}" has no maxTokens from remote /models or family defaults; upstream default cap will apply`,
+              )
+            }
+          }
           if (emitOnChange && this.catalogSignature !== '' && nextSignature !== this.catalogSignature) {
             this.deps.onModelsUpdated?.()
           }
@@ -301,9 +313,22 @@ export class OpenDesignLlmAdapter extends LlmAdapter {
     await this.ensureCatalog(false)
     const modelId = normalizeModelId(model)
     const options = this.deps.getOptions()
-    const meta = this.cachedMeta.get(modelId)
+    const baseMeta = this.cachedMeta.get(modelId)
       ?? options.defaultModels.find(m => m.id === modelId)
       ?? options.subscriptions.flatMap(s => s.models ?? []).find(m => m.id === modelId)
+    const fallbackMeta = lookupFallbackModelMetadata(modelId, options.defaultModels)
+    const meta: ModelConfigEntry | undefined = baseMeta || fallbackMeta
+      ? {
+          id: modelId,
+          ...(baseMeta ?? {}),
+          protocol: baseMeta?.protocol ?? fallbackMeta?.protocol,
+          contextWindow: baseMeta?.contextWindow ?? fallbackMeta?.contextWindow,
+          maxTokens: baseMeta?.maxTokens ?? fallbackMeta?.maxTokens,
+          supportsImages: baseMeta?.supportsImages ?? fallbackMeta?.supportsImages,
+          reasoningEfforts: baseMeta?.reasoningEfforts ?? fallbackMeta?.reasoningEfforts,
+          pricing: baseMeta?.pricing ?? fallbackMeta?.pricing,
+        }
+      : undefined
 
     const efforts = meta?.reasoningEfforts ?? DEFAULT_REASONING_EFFORTS
     const effortLabels: Record<string, string> = {

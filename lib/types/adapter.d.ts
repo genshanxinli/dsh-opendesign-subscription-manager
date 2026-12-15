@@ -51,6 +51,7 @@ export declare class OpenDesignLlmAdapter extends LlmAdapter {
     private lastAttemptAt;
     private catalogSignature;
     private inflightDiscovery;
+    private warnedMissingMaxTokens;
     constructor(deps: OpenDesignAdapterDeps);
     invalidateModelCache(): void;
     /**

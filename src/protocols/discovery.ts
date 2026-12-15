@@ -1,6 +1,6 @@
 import { attributionHeaders, type LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import type { ModelConfigEntry, ModelPricing, PluginOptions, SubscriptionConfigEntry } from '../config.ts'
-import { resolveSubscriptionBaseUrl } from '../config.ts'
+import { lookupFallbackModelMetadata, resolveSubscriptionBaseUrl } from '../config.ts'
 import type { ResolveSecret } from '../quota.ts'
 import { resolveDirectFetch } from '../http-client.ts'
 
@@ -499,6 +499,23 @@ export async function discoverUnifiedModels(
 
   // 3. Merge global defaultModels as fill-only fallbacks (preserving remote and sub.models fields)
   for (const item of options.defaultModels) upsertDefaults(item)
+
+  // 4. Fill remaining missing metadata (e.g. maxTokens/contextWindow on dated snapshots like
+  //    `deepseek-v4.1-flash-1214`) from prefix-matched user defaults, built-in defaults, and
+  //    family rules without adding phantom entries to the model list.
+  for (const [id, entry] of merged.entries()) {
+    const fallback = lookupFallbackModelMetadata(id, options.defaultModels)
+    if (!fallback) continue
+    merged.set(id, {
+      ...entry,
+      protocol: entry.protocol ?? fallback.protocol,
+      contextWindow: entry.contextWindow ?? fallback.contextWindow,
+      maxTokens: entry.maxTokens ?? fallback.maxTokens,
+      supportsImages: entry.supportsImages ?? fallback.supportsImages,
+      reasoningEfforts: entry.reasoningEfforts ?? fallback.reasoningEfforts,
+      pricing: entry.pricing ?? fallback.pricing,
+    })
+  }
 
   const models = [...merged.values()].map(toLlmModelInfo)
   return {

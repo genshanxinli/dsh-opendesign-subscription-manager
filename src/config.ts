@@ -160,6 +160,151 @@ export const FALLBACK_MODEL_PRICING: Record<string, ModelPricing> = {
   'gpt-5': { inputPer1M: 1.25, cacheReadPer1M: 0.125, cacheWritePer1M: 1.25, outputPer1M: 10, currency: 'USD' },
 }
 
+export interface ModelFamilyRule {
+  readonly pattern: RegExp
+  readonly defaults: Omit<ModelConfigEntry, 'id' | 'name'>
+}
+
+/**
+ * Family-level metadata templates used as a fill-only fallback when neither upstream
+ * `/v1/models` nor exact-ID `defaultModels` supplies `contextWindow` / `maxTokens` / etc.
+ * Ordered from most specific to most general so dated snapshots and variants (e.g.
+ * `deepseek-v4.1-flash-1214`, `deepseek-v4.1-flash-eco`, future `-MMDD` releases)
+ * automatically inherit the right output cap instead of silently omitting `max_tokens`.
+ */
+export const MODEL_FAMILY_DEFAULTS: readonly ModelFamilyRule[] = [
+  {
+    pattern: /^deepseek-v4\.1-flash(?:$|-)/i,
+    defaults: {
+      contextWindow: 1048000,
+      maxTokens: 128000,
+      supportsImages: true,
+      reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
+    },
+  },
+  {
+    pattern: /^deepseek-v4(?:$|[.-])/i,
+    defaults: {
+      contextWindow: 1048000,
+      maxTokens: 128000,
+      supportsImages: true,
+      reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
+    },
+  },
+  {
+    pattern: /^deepseek-(?:v3|r1|chat|reasoner)(?:$|[.-])/i,
+    defaults: {
+      contextWindow: 131072,
+      maxTokens: 65536,
+      reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
+    },
+  },
+  {
+    pattern: /^claude-sonnet-4(?:$|[.-])/i,
+    defaults: {
+      protocol: 'anthropic-messages',
+      contextWindow: 200000,
+      maxTokens: 16384,
+      supportsImages: true,
+      reasoningEfforts: ['off', 'low', 'medium', 'high'],
+    },
+  },
+  {
+    pattern: /^claude-haiku-5(?:$|[.-])/i,
+    defaults: {
+      contextWindow: 200000,
+      maxTokens: 16384,
+      supportsImages: true,
+      reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'],
+    },
+  },
+  {
+    pattern: /^gpt-5(?:$|[.-])/i,
+    defaults: {
+      protocol: 'openai-responses',
+      contextWindow: 272000,
+      maxTokens: 32768,
+      supportsImages: true,
+      reasoningEfforts: ['low', 'medium', 'high'],
+    },
+  },
+]
+
+function fillMissingMetadata(
+  base: Partial<Omit<ModelConfigEntry, 'id' | 'name'>>,
+  source: Partial<Omit<ModelConfigEntry, 'id' | 'name'>> | undefined,
+): Partial<Omit<ModelConfigEntry, 'id' | 'name'>> {
+  if (!source) return base
+  return {
+    protocol: base.protocol ?? source.protocol,
+    contextWindow: base.contextWindow ?? source.contextWindow,
+    maxTokens: base.maxTokens ?? source.maxTokens,
+    supportsImages: base.supportsImages ?? source.supportsImages,
+    reasoningEfforts: base.reasoningEfforts ?? source.reasoningEfforts,
+    pricing: base.pricing ?? source.pricing,
+  }
+}
+
+function findPrefixMatch(
+  modelIdLower: string,
+  entries: readonly ModelConfigEntry[],
+): ModelConfigEntry | undefined {
+  let best: ModelConfigEntry | undefined
+  for (const entry of entries) {
+    const candidate = entry.id.toLowerCase()
+    if (modelIdLower.startsWith(`${candidate}-`)) {
+      if (!best || candidate.length > best.id.length) best = entry
+    }
+  }
+  return best
+}
+
+/**
+ * Resolve fill-only fallback metadata for a model ID without injecting extra models into
+ * the catalog. Precedence (field-by-field, fill-only):
+ * 1. Exact ID in user-configured `defaultModels`
+ * 2. Longest `<baseId>-` prefix match in user-configured `defaultModels`
+ * 3. Exact ID in built-in `DEFAULT_OPENDESIGN_MODELS` (immune to stale YAML snapshots)
+ * 4. Longest `<baseId>-` prefix match in built-in `DEFAULT_OPENDESIGN_MODELS`
+ * 5. First matching rule in `MODEL_FAMILY_DEFAULTS`
+ */
+export function lookupFallbackModelMetadata(
+  modelId: string,
+  configuredDefaults: readonly ModelConfigEntry[] = [],
+): Partial<Omit<ModelConfigEntry, 'id' | 'name'>> | undefined {
+  const trimmed = modelId.trim()
+  if (!trimmed) return undefined
+  const lower = trimmed.toLowerCase()
+
+  let acc: Partial<Omit<ModelConfigEntry, 'id' | 'name'>> = {}
+  const exactConfigured = configuredDefaults.find(m => m.id.toLowerCase() === lower)
+  acc = fillMissingMetadata(acc, exactConfigured)
+
+  const prefixConfigured = findPrefixMatch(lower, configuredDefaults)
+  acc = fillMissingMetadata(acc, prefixConfigured)
+
+  const exactBuiltin = DEFAULT_OPENDESIGN_MODELS.find(m => m.id.toLowerCase() === lower)
+  acc = fillMissingMetadata(acc, exactBuiltin)
+
+  const prefixBuiltin = findPrefixMatch(lower, DEFAULT_OPENDESIGN_MODELS)
+  acc = fillMissingMetadata(acc, prefixBuiltin)
+
+  const family = MODEL_FAMILY_DEFAULTS.find(rule => rule.pattern.test(trimmed))
+  acc = fillMissingMetadata(acc, family?.defaults)
+
+  if (
+    acc.protocol === undefined
+    && acc.contextWindow === undefined
+    && acc.maxTokens === undefined
+    && acc.supportsImages === undefined
+    && acc.reasoningEfforts === undefined
+    && acc.pricing === undefined
+  ) {
+    return undefined
+  }
+  return acc
+}
+
 export function lookupFallbackPricing(modelId: string | undefined): ModelPricing | undefined {
   if (!modelId) return undefined
   const direct = FALLBACK_MODEL_PRICING[modelId]
@@ -168,7 +313,16 @@ export function lookupFallbackPricing(modelId: string | undefined): ModelPricing
   for (const [id, pricing] of Object.entries(FALLBACK_MODEL_PRICING)) {
     if (id.toLowerCase() === lower) return pricing
   }
-  return undefined
+  let bestPrefix: { len: number; pricing: ModelPricing } | undefined
+  for (const [id, pricing] of Object.entries(FALLBACK_MODEL_PRICING)) {
+    const idLower = id.toLowerCase()
+    if (lower.startsWith(`${idLower}-`)) {
+      if (!bestPrefix || idLower.length > bestPrefix.len) {
+        bestPrefix = { len: idLower.length, pricing }
+      }
+    }
+  }
+  return bestPrefix?.pricing
 }
 
 export type Config = {

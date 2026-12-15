@@ -66,6 +66,28 @@ export declare const DEFAULT_OPENDESIGN_MODELS: ModelConfigEntry[];
  * table.
  */
 export declare const FALLBACK_MODEL_PRICING: Record<string, ModelPricing>;
+export interface ModelFamilyRule {
+    readonly pattern: RegExp;
+    readonly defaults: Omit<ModelConfigEntry, 'id' | 'name'>;
+}
+/**
+ * Family-level metadata templates used as a fill-only fallback when neither upstream
+ * `/v1/models` nor exact-ID `defaultModels` supplies `contextWindow` / `maxTokens` / etc.
+ * Ordered from most specific to most general so dated snapshots and variants (e.g.
+ * `deepseek-v4.1-flash-1214`, `deepseek-v4.1-flash-eco`, future `-MMDD` releases)
+ * automatically inherit the right output cap instead of silently omitting `max_tokens`.
+ */
+export declare const MODEL_FAMILY_DEFAULTS: readonly ModelFamilyRule[];
+/**
+ * Resolve fill-only fallback metadata for a model ID without injecting extra models into
+ * the catalog. Precedence (field-by-field, fill-only):
+ * 1. Exact ID in user-configured `defaultModels`
+ * 2. Longest `<baseId>-` prefix match in user-configured `defaultModels`
+ * 3. Exact ID in built-in `DEFAULT_OPENDESIGN_MODELS` (immune to stale YAML snapshots)
+ * 4. Longest `<baseId>-` prefix match in built-in `DEFAULT_OPENDESIGN_MODELS`
+ * 5. First matching rule in `MODEL_FAMILY_DEFAULTS`
+ */
+export declare function lookupFallbackModelMetadata(modelId: string, configuredDefaults?: readonly ModelConfigEntry[]): Partial<Omit<ModelConfigEntry, 'id' | 'name'>> | undefined;
 export declare function lookupFallbackPricing(modelId: string | undefined): ModelPricing | undefined;
 export type Config = {
     [K in keyof PluginOptions]: PluginOptions[K] | {
